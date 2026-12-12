@@ -1,0 +1,29 @@
+[project]
+name = "model-300m"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.5.4",
+    "pytest>=9.2.0",
+    "torch>=2.15.0",
+    "triton>=3.9.0",
+]
+
+[project.scripts]
+model-300m = "model_300m:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+numpy = { index = "pytorch-cu132" }
+triton = { index = "pytorch-cu132" }

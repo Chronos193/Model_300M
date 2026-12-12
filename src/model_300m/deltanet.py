@@ -1,0 +1,197 @@
+import torch
+import math
+import torch.nn as nn
+import torch.nn.functional as F
+from .norm import L2Norm, ZeroCenteredRMSNorm
+
+# B , num_heads, T, head_dim ->  B, num_heads, T, head_dim
+class GatedDeltaRuleTT(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, q, k, v, g, b, w):
+        orig_dtype = q.dtype
+        q = q.float() # upcast 
+        k = k.float()
+        v = v.float()
+        g = g.float()
+        b = b.float()
+        w = w.float()
+        (B, H, T, d_head) = q.shape
+        S = torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
+        o_t_list = []
+        for i in range(T):
+            S_bar = torch.exp(g[:, :, i, :].reshape(B, H, d_head, 1)) * S
+            e_t = b[:, :, i, :] * k[:, :, i, :]
+            z_t = w[:, :, i, :] * v[:, :, i, :]
+            residual_t_trans = z_t - (e_t.unsqueeze(-2) @ S_bar).squeeze(-2)
+            S = S_bar + k[:, :, i, :].unsqueeze(-1) @ residual_t_trans.unsqueeze(-2)
+            o_t = (q[:, :, i, :].unsqueeze(-2) @ S).squeeze(-2)
+            o_t_list.append(o_t)
+
+        o = torch.stack(o_t_list, dim=2).to(dtype=orig_dtype) # downcast
+
+        return o
+
+# B, num_heads, T, head_dim
+class GatedDeltaRuleChunkWise(nn.Module):
+    def __init__(self, chuck_size:int):
+        super().__init__()
+        self.chunk_size = chuck_size
+
+    def forward(self, q, k, v, g, b, w):
+        orig_dtype = q.dtype
+        q = q.float() # upcast 
+        k = k.float()
+        v = v.float()
+        g = g.float()
+        b = b.float()
+        w = w.float()
+        (B, H, T, d_head) = q.shape
+        T_orig = T
+        pad = (-T) % self.chunk_size
+        if pad:
+            q, k, v, g, b, w = [F.pad(t, (0, 0, 0, pad)) for t in (q, k, v, g, b, w)]
+            T = T + pad
+        num_chunks = T // self.chunk_size
+        S = torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
+        lower_mask = torch.tril(torch.ones(self.chunk_size, self.chunk_size, device=q.device, dtype=torch.bool), diagonal=0)
+        eye = torch.eye(self.chunk_size, device=q.device, dtype=torch.float32)
+
+        outs= []
+        for i in range(num_chunks):
+            b_r = b[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+            k_r = k[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+            g_r = g[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+            w_r = w[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+            v_r = v[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+            q_r = q[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+
+            gamma_r = torch.cumsum(g_r, dim=2)
+            y_r = torch.exp(gamma_r)
+            E_r_bar = y_r * (b_r * k_r)
+            e_r = b_r * k_r
+            Z_r = w_r * v_r
+
+            gamma_row = gamma_r.unsqueeze(3)
+            gamma_col = gamma_r.unsqueeze(2)
+            e_row = e_r.unsqueeze(3)
+            k_col = k_r.unsqueeze(2)
+
+            diff = gamma_row - gamma_col
+            mask = lower_mask.unsqueeze(-1)
+            decay = torch.exp(torch.where(mask, diff, 0.0)) * mask
+            temp = (e_row * decay * k_col).sum(dim=-1).tril(diagonal=-1)
+            P = (q_r.unsqueeze(3) * decay * k_col).sum(dim=-1)
+
+            A = eye + temp
+            Y = torch.linalg.solve_triangular(A, E_r_bar, upper=False, unitriangular=True)
+            U = torch.linalg.solve_triangular(A, Z_r, upper=False, unitriangular=True)
+
+            D = U - Y @ S
+            Q_bar = y_r * q_r
+
+            O_chunk = Q_bar @ S + P @ D
+            outs.append(O_chunk)
+
+            gamma_end = gamma_r[:, :, -1:, :]
+            K_tail = torch.exp(gamma_end - gamma_r) * k_r # (B, H, self.chunk_size, d_head)
+
+            S = torch.exp(gamma_end.transpose(-1, -2)) * S + K_tail.transpose(-1, -2) @ D
+
+        out = torch.cat(outs, dim=2)[:, :, :T_orig, :].to(orig_dtype) # downcast
+        return out 
+
+
+# BTD -> BTD
+class GatedDeltaNet(nn.Module):
+    def __init__(self, d_model:int, num_heads:int, gate_rank:int, chunk_size:int, conv_kernel:int = 4):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = d_model//num_heads
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+
+        self.conv_q = nn.Conv1d(d_model, d_model, kernel_size=conv_kernel, groups=d_model, padding=conv_kernel-1)
+        self.conv_k = nn.Conv1d(d_model, d_model, kernel_size=conv_kernel, groups=d_model, padding=conv_kernel-1)
+        self.conv_v = nn.Conv1d(d_model, d_model, kernel_size=conv_kernel, groups=d_model, padding=conv_kernel-1)
+
+        u = torch.empty(num_heads,).uniform_(1, 16)
+        self.A_log = nn.Parameter(torch.log(u))
+
+        dt = torch.exp(torch.empty(num_heads, self.head_dim).uniform_(math.log(0.001), math.log(0.1)))
+        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
+
+        self.l2norm = L2Norm(dim=-1)
+        self.rmsnorm = ZeroCenteredRMSNorm(normalized_shape=self.head_dim)
+
+        self.W_f = nn.Sequential(
+            nn.Linear(d_model, gate_rank, bias=False),
+            nn.Linear(gate_rank, d_model, bias=False)
+        )
+        self.W_b = nn.Sequential(
+            nn.Linear(d_model, gate_rank, bias=False),
+            nn.Linear(gate_rank, d_model, bias=False)
+        )
+        self.W_w = nn.Sequential(
+            nn.Linear(d_model, gate_rank, bias=False),
+            nn.Linear(gate_rank, d_model, bias=False)
+        )
+
+        self.delta_logic = GatedDeltaRuleChunkWise(chunk_size)
+
+        self.W_gate = nn.Linear(d_model, d_model, bias=False)
+        self.W_out = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x:torch.Tensor):
+        (B, T, D) = x.shape
+
+        q = self.W_q(x) # B, T, D
+        k = self.W_k(x)
+        v = self.W_v(x)
+
+        q = torch.transpose(q, dim0=1, dim1=2) # B, D, T
+        k = torch.transpose(k, dim0=1, dim1=2)
+        v = torch.transpose(v, dim0=1, dim1=2)
+
+        q_conv = self.conv_q(q)[..., :T] # B, D, T
+        k_conv = self.conv_k(k)[..., :T]
+        v_conv = self.conv_v(v)[..., :T]
+
+        q_conv = F.silu(q_conv)
+        k_conv = F.silu(k_conv)
+        v_conv = F.silu(v_conv)
+
+        q_unnorm = torch.transpose(q_conv, dim0=1, dim1=2).contiguous().view(B, T, self.num_heads, self.head_dim).transpose(dim0=1, dim1=2) # B, num_head, T, head_dim
+        k_unnorm = torch.transpose(k_conv, dim0=1, dim1=2).contiguous().view(B, T, self.num_heads, self.head_dim).transpose(dim0=1, dim1=2)
+        v_unnorm = torch.transpose(v_conv, dim0=1, dim1=2).contiguous().view(B, T, self.num_heads, self.head_dim).transpose(dim0=1, dim1=2)
+
+        q_norm = self.l2norm(q_unnorm)
+        k_norm = self.l2norm(k_unnorm)
+
+        alpha_temp1 = F.softplus(self.W_f(x).view(B, T, self.num_heads, self.head_dim).float() + self.dt_bias.float())
+        alpha_temp2 = -torch.exp(self.A_log.view(1, 1,self.num_heads, 1).float())
+        alpha_temp3 = alpha_temp2*alpha_temp1
+
+        g = alpha_temp3.float().transpose(1, 2)
+        b = F.sigmoid(self.W_b(x)).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        w = F.sigmoid(self.W_w(x)).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+
+        o = self.delta_logic(q_norm, k_norm, v_unnorm, g, b, w)
+        o_norm = torch.transpose(self.rmsnorm(o), dim0=1, dim1=2).reshape(B, T, D)
+
+        gated_o = F.sigmoid(self.W_gate(x)) * o_norm
+        out = self.W_out(gated_o)
+
+        return out
+
+
+
+
+        
+
+
+
+
