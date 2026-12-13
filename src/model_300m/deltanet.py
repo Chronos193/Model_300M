@@ -3,6 +3,8 @@ import math
 import torch.nn as nn
 import torch.nn.functional as F
 from .norm import L2Norm, ZeroCenteredRMSNorm
+from .kernel import chunk_decay_triton
+from torch.utils.checkpoint import checkpoint
 
 # B , num_heads, T, head_dim ->  B, num_heads, T, head_dim
 class GatedDeltaRuleTT(nn.Module):
@@ -33,6 +35,19 @@ class GatedDeltaRuleTT(nn.Module):
 
         return o
 
+def _chunk_decay_ops(gamma_r, e_r, k_r, q_r, lower_mask):
+    gamma_row = gamma_r.unsqueeze(-2)
+    gamma_col = gamma_r.unsqueeze(-3)
+    e_row = e_r.unsqueeze(-2)
+    k_col = k_r.unsqueeze(-3)
+
+    diff = gamma_row - gamma_col
+    mask = lower_mask.unsqueeze(-1)
+    decay = torch.exp(torch.where(mask, diff, 0.0)) * mask
+    temp = (e_row * decay * k_col).sum(dim=-1).tril(diagonal=-1)
+    P = (q_r.unsqueeze(-2) * decay * k_col).sum(dim=-1)
+    return temp, P
+
 # B, num_heads, T, head_dim
 class GatedDeltaRuleChunkWise(nn.Module):
     def __init__(self, chuck_size:int):
@@ -55,49 +70,53 @@ class GatedDeltaRuleChunkWise(nn.Module):
             T = T + pad
         num_chunks = T // self.chunk_size
         S = torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
-        lower_mask = torch.tril(torch.ones(self.chunk_size, self.chunk_size, device=q.device, dtype=torch.bool), diagonal=0)
         eye = torch.eye(self.chunk_size, device=q.device, dtype=torch.float32)
+
+        b_r = b.view(B, H, num_chunks, self.chunk_size, d_head)
+        k_r = k.view(B, H, num_chunks, self.chunk_size, d_head)
+        g_r = g.view(B, H, num_chunks, self.chunk_size, d_head)
+        w_r = w.view(B, H, num_chunks, self.chunk_size, d_head)
+        v_r = v.view(B, H, num_chunks, self.chunk_size, d_head)
+        q_r = q.view(B, H, num_chunks, self.chunk_size, d_head)
+
+        gamma_r = torch.cumsum(g_r, dim=3)
+        y_r = torch.exp(gamma_r)
+        E_r_bar = y_r * (b_r * k_r)
+        e_r = b_r * k_r
+        Z_r = w_r * v_r
+
+        if gamma_r.is_cuda and (self.chunk_size % 16 == 0):
+            temp, P = chunk_decay_triton(gamma_r, e_r, k_r, q_r)
+        else:
+            lower_mask = torch.tril(torch.ones(self.chunk_size, self.chunk_size, device=q.device, dtype=torch.bool), diagonal=0)
+            temps, Ps = [], []   # Fallback for CPU / meta / non-16-multiple chunk sizes
+            for i in range(num_chunks):
+                t_i, p_i = checkpoint(
+                    _chunk_decay_ops,
+                    gamma_r[:, :, i], e_r[:, :, i], k_r[:, :, i], q_r[:, :, i], lower_mask,
+                    use_reentrant=False,
+                )
+                temps.append(t_i)
+                Ps.append(p_i)
+            temp = torch.stack(temps, dim=2)
+            P = torch.stack(Ps, dim=2)
+
+        A = eye + temp
+        Y = torch.linalg.solve_triangular(A, E_r_bar, upper=False, unitriangular=True)
+        U = torch.linalg.solve_triangular(A, Z_r, upper=False, unitriangular=True)
+
+        Q_bar = y_r * q_r
+        gamma_end = gamma_r[:, :, :, -1:, :]
+        K_tail = torch.exp(gamma_end - gamma_r) * k_r # (B, H, self.chunk_size, d_head)
 
         outs= []
         for i in range(num_chunks):
-            b_r = b[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
-            k_r = k[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
-            g_r = g[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
-            w_r = w[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
-            v_r = v[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
-            q_r = q[:, :, i*self.chunk_size:(i+1)*self.chunk_size, :]
+            D = U[:, :, i] - Y[:, :, i] @ S
 
-            gamma_r = torch.cumsum(g_r, dim=2)
-            y_r = torch.exp(gamma_r)
-            E_r_bar = y_r * (b_r * k_r)
-            e_r = b_r * k_r
-            Z_r = w_r * v_r
-
-            gamma_row = gamma_r.unsqueeze(3)
-            gamma_col = gamma_r.unsqueeze(2)
-            e_row = e_r.unsqueeze(3)
-            k_col = k_r.unsqueeze(2)
-
-            diff = gamma_row - gamma_col
-            mask = lower_mask.unsqueeze(-1)
-            decay = torch.exp(torch.where(mask, diff, 0.0)) * mask
-            temp = (e_row * decay * k_col).sum(dim=-1).tril(diagonal=-1)
-            P = (q_r.unsqueeze(3) * decay * k_col).sum(dim=-1)
-
-            A = eye + temp
-            Y = torch.linalg.solve_triangular(A, E_r_bar, upper=False, unitriangular=True)
-            U = torch.linalg.solve_triangular(A, Z_r, upper=False, unitriangular=True)
-
-            D = U - Y @ S
-            Q_bar = y_r * q_r
-
-            O_chunk = Q_bar @ S + P @ D
+            O_chunk = Q_bar[:, :, i] @ S + P[:, :, i] @ D
             outs.append(O_chunk)
 
-            gamma_end = gamma_r[:, :, -1:, :]
-            K_tail = torch.exp(gamma_end - gamma_r) * k_r # (B, H, self.chunk_size, d_head)
-
-            S = torch.exp(gamma_end.transpose(-1, -2)) * S + K_tail.transpose(-1, -2) @ D
+            S = torch.exp(gamma_end[:, :, i].transpose(-1, -2)) * S + K_tail[:, :, i].transpose(-1, -2) @ D
 
         out = torch.cat(outs, dim=2)[:, :, :T_orig, :].to(orig_dtype) # downcast
         return out 

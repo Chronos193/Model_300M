@@ -10,6 +10,7 @@ from .norm import ZeroCenteredRMSNorm
 class Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
+        self.config = config
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
@@ -35,6 +36,8 @@ class Model(nn.Module):
             if name.endswith(("W_o.weight", "W_out.weight", "W_down.weight")):
                 nn.init.normal_(param, mean=0.0, std=residual_std)
 
+
+
     def _init_weights(self, module: nn.Module):
         if isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -45,7 +48,7 @@ class Model(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
 
-    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor | None = None):
+    def forward(self, input_ids: torch.Tensor, targets:torch.Tensor| None = None):
         residual = [self.embed_tokens(input_ids)]
 
         for layer in self.layers: 
@@ -53,13 +56,19 @@ class Model(nn.Module):
 
         h = self.final_router(residual)
 
-        logits = self.lm_head(self.final_norm(h))
-        V = logits.size(-1)
+        h = self.final_norm(h)
 
-        if targets is not None:
-            loss = F.cross_entropy(logits.float().view(-1, V), targets.view(-1), ignore_index=-100)
-            return (logits, loss)
+        if self.config.loss_fused_lm:
+            return h
+
         else:
-            return (logits, None)
+            logits = self.lm_head(self.final_norm(h))
+            V = logits.size(-1)
+
+            if targets is not None:
+                loss = F.cross_entropy(logits.float().view(-1, V), targets.view(-1), ignore_index=-100)
+                return (logits, loss)
+            else:
+                return (logits, None)
 
 

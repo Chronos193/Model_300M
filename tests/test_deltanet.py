@@ -775,3 +775,62 @@ class TestOracleExtremeDecay:
         assert torch.isfinite(o).all()
         for name, gr in zip("qkvgbw", grads):
             assert torch.isfinite(gr).all(), f"{name} @ g={gv}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel tests")
+class TestTritonKernelCUDA:
+    @pytest.mark.parametrize("C,d", [(16, 8), (32, 32), (64, 64), (64, 96), (64, 128)])
+    def test_cuda_triton_fwd_and_bwd_match_sequential(self, C, d):
+        B, Hh, T = 2, 3, C * 2 + 5  # non-multiple T tests padding + multi-chunk
+        inp = [t.cuda() for t in rand_rule_inputs(B=B, Hh=Hh, T=T, d=d)]
+        go = torch.randn(B, Hh, T, d, device="cuda")
+        o_tt, g_tt = run_with_grads(GatedDeltaRuleTT(), inp, go)
+        o_ch, g_ch = run_with_grads(GatedDeltaRuleChunkWise(C), inp, go)
+        torch.testing.assert_close(o_ch, o_tt, atol=1e-4, rtol=1e-4)
+        for name, a, c in zip("qkvgbw", g_tt, g_ch):
+            torch.testing.assert_close(c, a, atol=1e-4, rtol=1e-4, msg=lambda s, n=name: f"{n}: {s}")
+
+    @pytest.mark.parametrize("gv", [-5.0, -50.0, -1e3])
+    def test_cuda_triton_extreme_decay_fwd_bwd(self, gv):
+        inp = [t.cuda() for t in oracle_inputs("extreme")]
+        inp[3] = torch.full_like(inp[3], gv)
+        go = torch.randn_like(inp[0])
+        o_tt, g_tt = run_with_grads(GatedDeltaRuleTT(), inp, go)
+        o_ch, g_ch = run_with_grads(GatedDeltaRuleChunkWise(OC), inp, go)
+        assert torch.isfinite(o_ch).all()
+        torch.testing.assert_close(o_ch, o_tt, atol=1e-4, rtol=1e-4)
+        for name, a, c in zip("qkvgbw", g_tt, g_ch):
+            assert torch.isfinite(c).all(), name
+            torch.testing.assert_close(c, a, atol=1e-4, rtol=1e-4)
+
+    def test_cuda_torch_compile_fullgraph_reduce_overhead(self):
+        m = GatedDeltaNet(d_model=256, num_heads=4, gate_rank=16, chunk_size=64).cuda()
+        m_ref = GatedDeltaNet(d_model=256, num_heads=4, gate_rank=16, chunk_size=64).cuda()
+        m_ref.load_state_dict(m.state_dict())
+        m_ref.delta_logic = GatedDeltaRuleTT()
+
+        m_compiled = torch.compile(m, fullgraph=True, mode="reduce-overhead")
+
+        # 1. Exact FP32 check (compiled Triton chunkwise vs sequential TT)
+        x32 = torch.randn(2, 128, 256, device="cuda", requires_grad=True)
+        x32_ref = x32.detach().clone().requires_grad_(True)
+        y32 = m_compiled(x32)
+        y32_ref = m_ref(x32_ref)
+        y32.sum().backward()
+        y32_ref.sum().backward()
+        torch.testing.assert_close(y32, y32_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(x32.grad, x32_ref.grad, atol=1e-4, rtol=1e-4)
+
+        # 2. BF16 autocast check (exact training setup in train.py)
+        m.zero_grad(set_to_none=True)
+        m_ref.zero_grad(set_to_none=True)
+        x = torch.randn(2, 128, 256, device="cuda", requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = m_compiled(x)
+            y_ref = m_ref(x_ref)
+        y.float().sum().backward()
+        y_ref.float().sum().backward()
+        torch.testing.assert_close(y.float(), y_ref.float(), atol=1e-1, rtol=1e-1)
+        torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-1, rtol=1e-1)
+
