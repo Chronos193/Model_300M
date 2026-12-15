@@ -3,7 +3,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from model_300m.config import ModelConfig
-from model_300m.layer import Layer, MultiHeadAttenResRouter
+from model_300m.layer_new import Layer, MultiHeadAttenResRouter
 from model_300m.model import Model
 from model_300m.norm import ZeroCenteredRMSNorm
 
@@ -27,6 +27,7 @@ def small_config(**overrides) -> ModelConfig:
         nheads_router=4,
         tie_embeddings=True,
         sublayers_per_block=6,
+        loss_fused_lm=False,
     )
     kw.update(overrides)
     return ModelConfig(**kw)
@@ -42,7 +43,7 @@ def seed():
 # ======================================================================
 class TestMetaFullConfig:
     def test_meta_init_and_param_count(self):
-        cfg = ModelConfig()
+        cfg = ModelConfig(loss_fused_lm=False)
         with torch.device("meta"):
             m = Model(cfg)
         assert len(m.layers) == cfg.num_blocks
@@ -55,7 +56,7 @@ class TestMetaFullConfig:
         assert total_params == 358_984_448
 
     def test_meta_untied_embeddings(self):
-        cfg = ModelConfig(tie_embeddings=False)
+        cfg = ModelConfig(tie_embeddings=False, loss_fused_lm=False)
         with torch.device("meta"):
             m = Model(cfg)
         assert m.lm_head.weight is not m.embed_tokens.weight
@@ -63,7 +64,7 @@ class TestMetaFullConfig:
         assert total_params == 358_984_448 + cfg.vocab_size * cfg.d_model
 
     def test_meta_forward_fp32(self):
-        cfg = ModelConfig()
+        cfg = ModelConfig(loss_fused_lm=False)
         with torch.device("meta"):
             m = Model(cfg)
             x = torch.zeros((2, 16), dtype=torch.long, device="meta")
@@ -79,7 +80,7 @@ class TestMetaFullConfig:
         assert loss.dtype == torch.float32
 
     def test_meta_forward_bf16(self):
-        cfg = ModelConfig()
+        cfg = ModelConfig(loss_fused_lm=False)
         with torch.device("meta"):
             m = Model(cfg).bfloat16()
             x = torch.zeros((2, 16), dtype=torch.long, device="meta")
@@ -91,7 +92,7 @@ class TestMetaFullConfig:
         assert loss.dtype == torch.float32
 
     def test_meta_autocast_bf16(self):
-        cfg = ModelConfig()
+        cfg = ModelConfig(loss_fused_lm=False)
         with torch.device("meta"):
             m = Model(cfg)
             x = torch.zeros((2, 16), dtype=torch.long, device="meta")

@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 from model_300m.attention import GatedFullAttention
 from model_300m.deltanet import GatedDeltaNet
-from model_300m.layer import Layer, MultiHeadAttenResRouter
+from model_300m.layer_new import Layer, MultiHeadAttenResRouter
 from model_300m.mlp import ReLU_SQ, SwiGLU
 from model_300m.norm import ZeroCenteredRMSNorm
 

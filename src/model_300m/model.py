@@ -2,7 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .layer import Layer, MultiHeadAttenResRouter
+from .layer_new import Layer, MultiHeadAttenResRouter
 from .config import ModelConfig
 from .norm import ZeroCenteredRMSNorm
 
@@ -19,6 +19,7 @@ class Model(nn.Module):
             self.lm_head.weight = self.embed_tokens.weight # tying weights
 
         self.final_router = MultiHeadAttenResRouter(config.d_model, config.nheads_router)
+        self.nheads_router = config.nheads_router
         layer_list = []
         for i in range(config.num_blocks):
             layer_list.append(Layer(config.d_model, config.num_q_heads, config.num_kv_heads, config.max_context, config.max_orig_context
@@ -27,6 +28,11 @@ class Model(nn.Module):
 
         self.layers = nn.ModuleList(layer_list)
         self.final_norm = ZeroCenteredRMSNorm(normalized_shape=config.d_model)
+        self.rms_norm = nn.RMSNorm(
+            normalized_shape=(config.d_model // self.nheads_router),
+            eps=1e-6,
+            elementwise_affine=False,
+        )
 
         self.apply(self._init_weights)
 
@@ -49,12 +55,18 @@ class Model(nn.Module):
 
 
     def forward(self, input_ids: torch.Tensor, targets:torch.Tensor| None = None):
-        residual = [self.embed_tokens(input_ids)]
+        b0 = self.embed_tokens(input_ids)
+        (B, T, D) = b0.shape
+        d = D//self.nheads_router
+        blocks = [b0]
+        cached_keys = [self.rms_norm(b0.view(B, T, self.nheads_router, d).float())]
 
-        for layer in self.layers: 
-            residual = residual + [layer(residual)]
+        for layer in self.layers:
+            b_next = layer(blocks, cached_keys)
+            blocks = blocks + [b_next]
+            cached_keys = cached_keys + [self.rms_norm(b_next.view(B, T, self.nheads_router, d).float())]
 
-        h = self.final_router(residual)
+        h = self.final_router(blocks, cached_keys=cached_keys)
 
         h = self.final_norm(h)
 
@@ -62,7 +74,7 @@ class Model(nn.Module):
             return h
 
         else:
-            logits = self.lm_head(self.final_norm(h))
+            logits = self.lm_head(h)
             V = logits.size(-1)
 
             if targets is not None:

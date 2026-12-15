@@ -77,7 +77,7 @@ def train():
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if p.ndim == 2 and "embed_tokens" not in name and "lm_head" not in name:
+            if p.ndim == 2 and "embed_tokens" not in name and "lm_head" not in name and "dt_bias" not in name:
                 muon_params.append(p)
             else:
                 adamw_params.append(p)
