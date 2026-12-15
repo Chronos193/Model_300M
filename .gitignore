@@ -7,6 +7,8 @@ wheels/
 *.egg-info
 .pytest_cache
 *.log
+*.json
+*.pickle
 
 # Virtual environments
 .venv

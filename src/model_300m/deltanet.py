@@ -81,8 +81,8 @@ class GatedDeltaRuleChunkWise(nn.Module):
 
         gamma_r = torch.cumsum(g_r, dim=3)
         y_r = torch.exp(gamma_r)
-        E_r_bar = y_r * (b_r * k_r)
         e_r = b_r * k_r
+        E_r_bar = y_r * e_r
         Z_r = w_r * v_r
 
         if gamma_r.is_cuda and (self.chunk_size % 16 == 0):
@@ -124,10 +124,11 @@ class GatedDeltaRuleChunkWise(nn.Module):
 
 # BTD -> BTD
 class GatedDeltaNet(nn.Module):
-    def __init__(self, d_model:int, num_heads:int, gate_rank:int, chunk_size:int, conv_kernel:int = 4):
+    def __init__(self, d_model:int, num_heads:int, gate_rank:int, chunk_size:int, conv_kernel:int = 4, allow_neg_eigval:bool = True):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = d_model//num_heads
+        self.allow_neg_eigval = allow_neg_eigval
 
         self.W_q = nn.Linear(d_model, d_model, bias=False)
         self.W_k = nn.Linear(d_model, d_model, bias=False)
@@ -192,10 +193,11 @@ class GatedDeltaNet(nn.Module):
 
         alpha_temp1 = F.softplus(self.W_f(x).view(B, T, self.num_heads, self.head_dim).float() + self.dt_bias.float())
         alpha_temp2 = -torch.exp(self.A_log.view(1, 1,self.num_heads, 1).float())
-        alpha_temp3 = alpha_temp2*alpha_temp1
 
-        g = alpha_temp3.float().transpose(1, 2)
+        g = (alpha_temp2*alpha_temp1).float().transpose(1, 2)
         b = F.sigmoid(self.W_b(x)).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        if self.allow_neg_eigval:
+            b = b * 2.0
         w = F.sigmoid(self.W_w(x)).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
 
         o = self.delta_logic(q_norm, k_norm, v_unnorm, g, b, w)
