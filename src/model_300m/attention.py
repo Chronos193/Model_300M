@@ -18,6 +18,8 @@ class GatedFullAttention(nn.Module):
         self.num_q_heads = num_q_heads
         self.num_kv_heads = num_kv_heads
 
+        self.enable_gqa = self.num_q_heads != self.num_kv_heads
+
         self.RoPE_frac = RoPE_frac
 
 
@@ -55,7 +57,7 @@ class GatedFullAttention(nn.Module):
         k_rope = apply_rope(k_pre_rope, self.cos, self.sin, 0, T, fraction=self.RoPE_frac)
         
         #Step 4
-        temp = F.scaled_dot_product_attention(q_rope, k_rope, v_unnormalized, is_causal=True, enable_gqa=True, scale=(self.mscale**2/math.sqrt(self.head_dim)))
+        temp = F.scaled_dot_product_attention(q_rope, k_rope, v_unnormalized, is_causal=True, enable_gqa=self.enable_gqa, scale=(self.mscale**2/math.sqrt(self.head_dim)))
         temp = temp.transpose(1, 2).contiguous().view(B, T, D)
 
         #Step 5
