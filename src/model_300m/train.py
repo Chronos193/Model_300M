@@ -162,7 +162,7 @@ def train():
                     print(f"Steps : {i} | Loss : {loss}")
 
                 if args.mode == "profile" or args.mode == "pprofile":
-                    prof.step()
+                    prof.step()  # type:ignore
 
     finally:
         if args.mode == "mem":
