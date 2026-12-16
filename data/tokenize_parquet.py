@@ -405,6 +405,109 @@ class SWHFetcher:
 
 
 # ---------------------------------------------------------------------------
+# Live progress bar (tqdm when installed, periodic status line fallback)
+# ---------------------------------------------------------------------------
+
+
+class ProgressTracker:
+    """Shows live token progress, throughput, ETA, current parquet, and shard buffer fill."""
+
+    def __init__(
+        self,
+        desc: str,
+        initial_tokens: int,
+        total_tokens: int | None,
+        total_parquets: int,
+        fallback_interval_sec: float = 5.0,
+    ):
+        self.desc = desc
+        self.total_tokens = total_tokens
+        self.total_parquets = total_parquets
+        self.fallback_interval_sec = fallback_interval_sec
+        self.current_tokens = initial_tokens
+        self.session_tokens = 0
+        self.start_time = time.time()
+        self.last_fallback_log = self.start_time
+        self._pq_str = f"0/{total_parquets}"
+        self._shards = 0
+        self._buf_pct = 0
+
+        try:
+            from tqdm import tqdm
+
+            self._tqdm_cls = tqdm
+            self._bar = tqdm(
+                total=total_tokens,
+                initial=initial_tokens,
+                desc=desc,
+                unit="tok",
+                unit_scale=True,
+                unit_divisor=1000,
+                dynamic_ncols=True,
+                smoothing=0.1,
+            )
+        except ImportError:
+            self._tqdm_cls = None
+            self._bar = None
+
+    def set_context(self, parquet_num: int, shards: int, buf_len: int, target_len: int) -> None:
+        self._pq_str = f"{parquet_num}/{self.total_parquets}"
+        self._shards = shards
+        self._buf_pct = int(100 * buf_len / target_len) if target_len > 0 else 100
+        if self._bar is not None:
+            self._bar.set_postfix(
+                pq=self._pq_str,
+                shards=self._shards,
+                buf=f"{self._buf_pct}%",
+                refresh=False,
+            )
+
+    def update(self, n_tokens: int, shards: int, buf_len: int, target_len: int) -> None:
+        if n_tokens <= 0:
+            return
+        self.current_tokens += n_tokens
+        self.session_tokens += n_tokens
+        self._shards = shards
+        self._buf_pct = int(100 * buf_len / target_len) if target_len > 0 else 100
+
+        if self._bar is not None:
+            self._bar.set_postfix(
+                pq=self._pq_str,
+                shards=self._shards,
+                buf=f"{self._buf_pct}%",
+                refresh=False,
+            )
+            self._bar.update(n_tokens)
+        else:
+            now = time.time()
+            if now - self.last_fallback_log >= self.fallback_interval_sec:
+                self.last_fallback_log = now
+                elapsed = max(now - self.start_time, 1e-6)
+                rate = self.session_tokens / elapsed / 1e6
+                if self.total_tokens:
+                    pct = 100.0 * self.current_tokens / self.total_tokens
+                    prog = f"{self.current_tokens:,}/{self.total_tokens:,} ({pct:.1f}%)"
+                else:
+                    prog = f"{self.current_tokens:,}"
+                print(
+                    f"[PROGRESS] {self.desc}: {prog} tok | {rate:.2f}M tok/s | "
+                    f"pq={self._pq_str} | shards={self._shards} | buf={self._buf_pct}%",
+                    flush=True,
+                )
+
+    def write(self, msg: str) -> None:
+        if self._tqdm_cls is not None and self._bar is not None:
+            self._tqdm_cls.write(msg)
+        else:
+            print(msg, flush=True)
+
+    def close(self) -> None:
+        if self._bar is not None:
+            self._bar.close()
+            self._bar = None
+
+
+# ---------------------------------------------------------------------------
 # Shard buffer with fast batch-copy path + token-exact checkpointing
 # ---------------------------------------------------------------------------
 
@@ -419,12 +522,14 @@ class ShardAccumulator:
         output_dir: Path,
         staging_dir: Path,
         dtype: np.dtype,
+        progress: ProgressTracker | None = None,
     ):
         self.state = state
         self.state_path = state_path
         self.output_dir = output_dir
         self.staging_dir = staging_dir
         self.dtype = dtype
+        self.progress = progress
 
         self.buf = np.empty(state.shard_tokens, dtype=dtype)
         self.buf_len = 0
@@ -507,12 +612,15 @@ class ShardAccumulator:
             if st.max_tokens is not None
             else f"{st.train_tokens_written:,}"
         )
-        print(
+        msg = (
             f"[COMMIT] {filename} ({n_written:,} toks, {mb:.1f} MB in {copy_sec:.1f}s) | "
             f"val={st.val_tokens_written:,} train={budget_str} | "
-            f"avg={tok_per_sec / 1e6:.2f}M tok/s",
-            flush=True,
+            f"avg={tok_per_sec / 1e6:.2f}M tok/s"
         )
+        if self.progress is not None:
+            self.progress.write(msg)
+        else:
+            print(msg, flush=True)
 
     def add_batch(
         self,
@@ -549,10 +657,15 @@ class ShardAccumulator:
                 self.buf_len += total_batch_tokens
                 self.session_tokens += total_batch_tokens
                 self.state.total_docs += len(encoded_docs)
+                if self.progress is not None:
+                    self.progress.update(
+                        total_batch_tokens, len(self.state.shards), self.buf_len, self.target_len
+                    )
                 return False
 
         # Exact boundary path: tracks (parquet_idx, row_idx, token_offset) to the single token.
         pending_resume_tok = resume_token_offset
+        batch_added_tokens = 0
         for row_idx, ids in zip(row_indices, encoded_docs):
             doc_len = len(ids) + 1  # +1 for trailing EOS
             if pending_resume_tok > 0 and row_idx == resume_row_offset:
@@ -575,9 +688,18 @@ class ShardAccumulator:
                 self.buf[self.buf_len : self.buf_len + take] = doc_arr[pos : pos + take]
                 self.buf_len += take
                 self.session_tokens += take
+                batch_added_tokens += take
                 pos += take
 
                 if self.buf_len == self.target_len:
+                    if self.progress is not None and batch_added_tokens > 0:
+                        self.progress.update(
+                            batch_added_tokens,
+                            len(self.state.shards),
+                            self.buf_len,
+                            self.target_len,
+                        )
+                        batch_added_tokens = 0
                     if pos < doc_len:
                         next_row, next_tok = row_idx, pos
                     else:
@@ -585,6 +707,10 @@ class ShardAccumulator:
                     self._commit_current_buffer(parquet_idx, next_row, next_tok)
                     if self.done:
                         return True
+        if self.progress is not None and batch_added_tokens > 0:
+            self.progress.update(
+                batch_added_tokens, len(self.state.shards), self.buf_len, self.target_len
+            )
         return False
 
     def flush_final(self, total_parquets: int) -> None:
@@ -849,7 +975,7 @@ def run_pipeline(
     dtype = dtype_for_vocab(vocab_size)
 
     print(
-        f"[INIT] dataset={dataset_name} | tokenizer={tokenizer_id} "
+        f"[INIT] dataset={dataset_name} | cpus={os.cpu_count()} | tokenizer={tokenizer_id} "
         f"(vocab={vocab_size}, eos={eos_token_id}, dtype={dtype})",
         flush=True,
     )
@@ -931,12 +1057,22 @@ def run_pipeline(
         )
 
     eff_batch_size = batch_size if batch_size is not None else (512 if swh_blob_column else 4096)
+    total_target_tokens = (
+        state.val_tokens + state.max_tokens if state.max_tokens is not None else None
+    )
+    progress = ProgressTracker(
+        desc=dataset_name,
+        initial_tokens=state.val_tokens_written + state.train_tokens_written,
+        total_tokens=total_target_tokens,
+        total_parquets=len(state.parquet_files),
+    )
     acc = ShardAccumulator(
         state=state,
         state_path=state_path,
         output_dir=dataset_dir,
         staging_dir=staging_dir,
         dtype=dtype,
+        progress=progress,
     )
 
     swh_fetcher = SWHFetcher(max_workers=swh_workers) if swh_blob_column else None
@@ -965,6 +1101,7 @@ def run_pipeline(
             is_resume_file = pq_idx == initial_resume_pq
             skip_rows = initial_resume_row if is_resume_file else 0
             resume_tok = initial_resume_tok if is_resume_file else 0
+            progress.set_context(pq_idx + 1, len(state.shards), acc.buf_len, acc.target_len)
 
             # Acquire parquet file onto local SSD (or read directly if local_parquet_dir).
             if local_parquet_dir is not None:
@@ -974,9 +1111,8 @@ def run_pipeline(
                 shutil.rmtree(dl_dir, ignore_errors=True)
                 dl_dir.mkdir(parents=True, exist_ok=True)
                 t_dl = time.time()
-                print(
-                    f"[PARQUET {pq_idx + 1}/{total_parquets}] Downloading {rel_path} ...",
-                    flush=True,
+                progress.write(
+                    f"[PARQUET {pq_idx + 1}/{total_parquets}] Downloading {rel_path} ..."
                 )
                 downloaded = hf_hub_download(
                     repo_id=repo,
@@ -987,10 +1123,9 @@ def run_pipeline(
                 )
                 local_pq = Path(downloaded)
                 dl_mb = local_pq.stat().st_size / (1024 * 1024)
-                print(
+                progress.write(
                     f"[PARQUET {pq_idx + 1}/{total_parquets}] Downloaded {dl_mb:.1f} MB "
-                    f"in {time.time() - t_dl:.1f}s (skip_rows={skip_rows})",
-                    flush=True,
+                    f"in {time.time() - t_dl:.1f}s (skip_rows={skip_rows})"
                 )
                 cleanup_dl = True
 
@@ -1037,25 +1172,24 @@ def run_pipeline(
         if not acc.done:
             acc.flush_final(total_parquets)
 
-        print(
+        progress.write(
             f"[COMPLETE] {dataset_name}: {len(state.shards)} shards | "
             f"val={state.val_tokens_written:,} | train={state.train_tokens_written:,} | "
-            f"docs={state.total_docs:,} (skipped={state.skipped_docs:,})",
-            flush=True,
+            f"docs={state.total_docs:,} (skipped={state.skipped_docs:,})"
         )
         return state
 
     except KeyboardInterrupt:
-        print(
+        progress.write(
             f"\n[INTERRUPTED] Safe checkpoint preserved at {state_path}.\n"
             f"  Last committed state: parquet={state.resume_parquet_idx}, "
             f"row={state.resume_row_offset}, val={state.val_tokens_written:,}, "
             f"train={state.train_tokens_written:,}.\n"
-            f"  Re-run the exact same command to resume seamlessly.",
-            flush=True,
+            f"  Re-run the exact same command to resume seamlessly."
         )
         raise
     finally:
+        progress.close()
         if swh_fetcher is not None:
             swh_fetcher.close()
         shutil.rmtree(dl_dir, ignore_errors=True)
