@@ -1,9 +1,11 @@
 import math
+
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from .layer_new import Layer, MultiHeadAttenResRouter
+from torch import nn
+
 from .config import ModelConfig
+from .layer_new import Layer, MultiHeadAttenResRouter
 from .norm import ZeroCenteredRMSNorm
 
 
@@ -16,15 +18,31 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
         if config.tie_embeddings:
-            self.lm_head.weight = self.embed_tokens.weight # tying weights
+            self.lm_head.weight = self.embed_tokens.weight  # tying weights
 
-        self.final_router = MultiHeadAttenResRouter(config.d_model, config.nheads_router)
+        self.final_router = MultiHeadAttenResRouter(
+            config.d_model, config.nheads_router
+        )
         self.nheads_router = config.nheads_router
         layer_list = []
         for i in range(config.num_blocks):
-            layer_list.append(Layer(config.d_model, config.num_q_heads, config.num_kv_heads, config.max_context, config.max_orig_context
-                                    , config.rope_frac, config.num_heads_delta, config.gate_rank_delta, config.chunk_size_delta, config.ff_frac,
-                                    config.mlp_type, config.nheads_router, config.conv_kernel_delta))
+            layer_list.append(
+                Layer(
+                    config.d_model,
+                    config.num_q_heads,
+                    config.num_kv_heads,
+                    config.max_context,
+                    config.max_orig_context,
+                    config.rope_frac,
+                    config.num_heads_delta,
+                    config.gate_rank_delta,
+                    config.chunk_size_delta,
+                    config.ff_frac,
+                    config.mlp_type,
+                    config.nheads_router,
+                    config.conv_kernel_delta,
+                )
+            )
 
         self.layers = nn.ModuleList(layer_list)
         self.final_norm = ZeroCenteredRMSNorm(normalized_shape=config.d_model)
@@ -42,8 +60,6 @@ class Model(nn.Module):
             if name.endswith(("W_o.weight", "W_out.weight", "W_down.weight")):
                 nn.init.normal_(param, mean=0.0, std=residual_std)
 
-
-
     def _init_weights(self, module: nn.Module):
         if isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -53,18 +69,19 @@ class Model(nn.Module):
         if isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-
-    def forward(self, input_ids: torch.Tensor, targets:torch.Tensor| None = None):
+    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor | None = None):
         b0 = self.embed_tokens(input_ids)
         (B, T, D) = b0.shape
-        d = D//self.nheads_router
+        d = D // self.nheads_router
         blocks = [b0]
         cached_keys = [self.rms_norm(b0.view(B, T, self.nheads_router, d).float())]
 
         for layer in self.layers:
             b_next = layer(blocks, cached_keys)
             blocks = blocks + [b_next]
-            cached_keys = cached_keys + [self.rms_norm(b_next.view(B, T, self.nheads_router, d).float())]
+            cached_keys = cached_keys + [
+                self.rms_norm(b_next.view(B, T, self.nheads_router, d).float())
+            ]
 
         h = self.final_router(blocks, cached_keys=cached_keys)
 
@@ -78,9 +95,9 @@ class Model(nn.Module):
             V = logits.size(-1)
 
             if targets is not None:
-                loss = F.cross_entropy(logits.float().view(-1, V), targets.view(-1), ignore_index=-100)
+                loss = F.cross_entropy(
+                    logits.float().view(-1, V), targets.view(-1), ignore_index=-100
+                )
                 return (logits, loss)
             else:
                 return (logits, None)
-
-
