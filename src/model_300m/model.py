@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .cache import ModelCache
 from .config import ModelConfig
 from .layer_new import Layer, MultiHeadAttenResRouter
 from .norm import ZeroCenteredRMSNorm
@@ -69,15 +70,39 @@ class Model(nn.Module):
         if isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor | None = None):
+    def allocate_cache(
+        self,
+        batch_size: int = 1,
+        max_seq_len: int | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> ModelCache:
+        """Allocate a hybrid Attention KV + Gated DeltaNet cache matching this model."""
+        dev = self.embed_tokens.weight.device if device is None else device
+        dt = self.embed_tokens.weight.dtype if dtype is None else dtype
+        return ModelCache.allocate(
+            self.config,
+            batch_size=batch_size,
+            max_seq_len=max_seq_len,
+            device=dev,
+            dtype=dt,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        cache: ModelCache | None = None,
+    ):
         b0 = self.embed_tokens(input_ids)
         (B, T, D) = b0.shape
         d = D // self.nheads_router
         blocks = [b0]
         cached_keys = [self.rms_norm(b0.view(B, T, self.nheads_router, d).float())]
 
-        for layer in self.layers:
-            b_next = layer(blocks, cached_keys)
+        for i, layer in enumerate(self.layers):
+            layer_cache = cache.layers[i] if cache is not None else None
+            b_next = layer(blocks, cached_keys, cache=layer_cache)
             blocks = blocks + [b_next]
             cached_keys = cached_keys + [
                 self.rms_norm(b_next.view(B, T, self.nheads_router, d).float())

@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,6 +7,9 @@ from .attention import GatedFullAttention
 from .deltanet import GatedDeltaNet
 from .mlp import SwiGLU, ReLU_SQ
 from .norm import ZeroCenteredRMSNorm
+
+if TYPE_CHECKING:
+    from .cache import LayerCache
 
 
 class MultiHeadAttenResRouter(nn.Module):
@@ -80,6 +85,7 @@ class Layer(nn.Module):
         self,
         blocks: list[torch.Tensor],
         cached_block_keys: list[torch.Tensor] | None = None,
+        cache: "LayerCache | None" = None,
     ) -> torch.Tensor:
         if cached_block_keys is None:
             B, T, _ = blocks[0].shape
@@ -89,7 +95,9 @@ class Layer(nn.Module):
 
         # Sublayer 1 (GDN-2 #1): no partial exists yet, so route over past blocks only
         h = self.router1(blocks, cached_keys=cached_block_keys)
-        partial = self.delta_net1(self.pre_norm1(h))
+        partial = self.delta_net1(
+            self.pre_norm1(h), delta_cache=cache.delta1 if cache is not None else None
+        )
 
         # Sublayer 2 (MLP #1): route over past blocks + current partial sum
         h = self.router2(blocks + [partial], cached_keys=cached_block_keys)
@@ -97,7 +105,9 @@ class Layer(nn.Module):
 
         # Sublayer 3 (GDN-2 #2)
         h = self.router3(blocks + [partial], cached_keys=cached_block_keys)
-        partial = partial + self.delta_net2(self.pre_norm2(h))
+        partial = partial + self.delta_net2(
+            self.pre_norm2(h), delta_cache=cache.delta2 if cache is not None else None
+        )
 
         # Sublayer 4 (MLP #2)
         h = self.router4(blocks + [partial], cached_keys=cached_block_keys)
@@ -105,7 +115,9 @@ class Layer(nn.Module):
 
         # Sublayer 5 (Full Attention)
         h = self.router5(blocks + [partial], cached_keys=cached_block_keys)
-        partial = partial + self.atten(self.pre_norm3(h))
+        partial = partial + self.atten(
+            self.pre_norm3(h), kv_cache=cache.attn if cache is not None else None
+        )
 
         # Sublayer 6 (MLP #3)
         h = self.router6(blocks + [partial], cached_keys=cached_block_keys)

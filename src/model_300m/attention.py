@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 import math
 
 import torch
@@ -6,6 +8,9 @@ from torch import nn
 
 from .norm import ZeroCenteredRMSNorm
 from .prope import apply_rope, precompute_angles
+
+if TYPE_CHECKING:
+    from .cache import AttentionKVState
 
 
 # BTD -> BTD
@@ -48,7 +53,11 @@ class GatedFullAttention(nn.Module):
         self.cos: torch.Tensor
         self.sin: torch.Tensor
 
-    def forward(self, x: torch.Tensor):
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: "AttentionKVState | None" = None,
+    ):
 
         # Step 1
         q = self.W_q(x)
@@ -71,23 +80,79 @@ class GatedFullAttention(nn.Module):
         q_pre_rope = self.norm(q_unnormalized)
         k_pre_rope = self.norm(k_unnormalized)
 
-        # Step 3
+        # Step 3: RoPE with position offset when using KV cache
+        if kv_cache is None:
+            start_pos = 0
+            end_pos = T
+        else:
+            start_pos = kv_cache.seq_len
+            end_pos = start_pos + T
+            if end_pos > kv_cache.max_seq_len or end_pos > self.cos.shape[0]:
+                raise ValueError(
+                    f"Sequence length {end_pos} exceeds cache/context limit "
+                    f"(cache={kv_cache.max_seq_len}, max_context={self.cos.shape[0]})."
+                )
+
         q_rope = apply_rope(
-            q_pre_rope, self.cos, self.sin, 0, T, fraction=self.RoPE_frac
+            q_pre_rope, self.cos, self.sin, start_pos, end_pos, fraction=self.RoPE_frac
         )
         k_rope = apply_rope(
-            k_pre_rope, self.cos, self.sin, 0, T, fraction=self.RoPE_frac
+            k_pre_rope, self.cos, self.sin, start_pos, end_pos, fraction=self.RoPE_frac
         )
 
-        # Step 4
-        temp = F.scaled_dot_product_attention(
-            q_rope,
-            k_rope,
-            v_unnormalized,
-            is_causal=True,
-            enable_gqa=self.enable_gqa,
-            scale=(self.mscale**2 / math.sqrt(self.head_dim)),
-        )
+        # Step 4: Update KV cache and compute causal attention
+        scale = self.mscale**2 / math.sqrt(self.head_dim)
+        if kv_cache is None:
+            temp = F.scaled_dot_product_attention(
+                q_rope,
+                k_rope,
+                v_unnormalized,
+                is_causal=True,
+                enable_gqa=self.enable_gqa,
+                scale=scale,
+            )
+        else:
+            kv_cache.k[:B, :, start_pos:end_pos, :] = k_rope
+            kv_cache.v[:B, :, start_pos:end_pos, :] = v_unnormalized
+            kv_cache.seq_len = end_pos
+
+            k_attn = kv_cache.k[:B, :, :end_pos, :].to(q_rope.dtype)
+            v_attn = kv_cache.v[:B, :, :end_pos, :].to(q_rope.dtype)
+
+            if start_pos == 0:
+                # Fresh prefill (T == end_pos): standard causal mask
+                temp = F.scaled_dot_product_attention(
+                    q_rope,
+                    k_attn,
+                    v_attn,
+                    is_causal=True,
+                    enable_gqa=self.enable_gqa,
+                    scale=scale,
+                )
+            elif T == 1:
+                # Single-token decode: query is at the latest position, attends to all 0..end_pos-1
+                temp = F.scaled_dot_product_attention(
+                    q_rope,
+                    k_attn,
+                    v_attn,
+                    is_causal=False,
+                    enable_gqa=self.enable_gqa,
+                    scale=scale,
+                )
+            else:
+                # Multi-token chunked prefill with existing cache: bottom-right causal mask
+                q_pos = start_pos + torch.arange(T, device=q_rope.device)[:, None]
+                k_pos = torch.arange(end_pos, device=q_rope.device)[None, :]
+                attn_mask = k_pos <= q_pos
+                temp = F.scaled_dot_product_attention(
+                    q_rope,
+                    k_attn,
+                    v_attn,
+                    attn_mask=attn_mask,
+                    is_causal=False,
+                    enable_gqa=self.enable_gqa,
+                    scale=scale,
+                )
         temp = temp.transpose(1, 2).contiguous().view(B, T, D)
 
         # Step 5

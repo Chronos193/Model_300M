@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 import torch
 import math
 import torch.nn as nn
@@ -6,33 +8,66 @@ from .norm import L2Norm, ZeroCenteredRMSNorm
 from .kernel import chunk_decay_triton
 from torch.utils.checkpoint import checkpoint
 
+if TYPE_CHECKING:
+    from .cache import DeltaNetState
+
+
+def _delta_rule_recurrent(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact token-by-token Gated Delta Rule recurrence returning (out, final_S)."""
+    orig_dtype = q.dtype
+    q = q.float()
+    k = k.float()
+    v = v.float()
+    g = g.float()
+    b = b.float()
+    w = w.float()
+    (B, H, T, d_head) = q.shape
+    S = (
+        initial_state.float()
+        if initial_state is not None
+        else torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
+    )
+    o_t_list = []
+    for i in range(T):
+        S_bar = torch.exp(g[:, :, i, :].reshape(B, H, d_head, 1)) * S
+        e_t = b[:, :, i, :] * k[:, :, i, :]
+        z_t = w[:, :, i, :] * v[:, :, i, :]
+        residual_t_trans = z_t - (e_t.unsqueeze(-2) @ S_bar).squeeze(-2)
+        S = S_bar + k[:, :, i, :].unsqueeze(-1) @ residual_t_trans.unsqueeze(-2)
+        o_t = (q[:, :, i, :].unsqueeze(-2) @ S).squeeze(-2)
+        o_t_list.append(o_t)
+
+    o = torch.stack(o_t_list, dim=2).to(dtype=orig_dtype)
+    return o, S
+
+
 # B , num_heads, T, head_dim ->  B, num_heads, T, head_dim
 class GatedDeltaRuleTT(nn.Module):
     def __init__(self):
         super().__init__()
 
-    def forward(self, q, k, v, g, b, w):
-        orig_dtype = q.dtype
-        q = q.float() # upcast 
-        k = k.float()
-        v = v.float()
-        g = g.float()
-        b = b.float()
-        w = w.float()
-        (B, H, T, d_head) = q.shape
-        S = torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
-        o_t_list = []
-        for i in range(T):
-            S_bar = torch.exp(g[:, :, i, :].reshape(B, H, d_head, 1)) * S
-            e_t = b[:, :, i, :] * k[:, :, i, :]
-            z_t = w[:, :, i, :] * v[:, :, i, :]
-            residual_t_trans = z_t - (e_t.unsqueeze(-2) @ S_bar).squeeze(-2)
-            S = S_bar + k[:, :, i, :].unsqueeze(-1) @ residual_t_trans.unsqueeze(-2)
-            o_t = (q[:, :, i, :].unsqueeze(-2) @ S).squeeze(-2)
-            o_t_list.append(o_t)
-
-        o = torch.stack(o_t_list, dim=2).to(dtype=orig_dtype) # downcast
-
+    def forward(
+        self,
+        q,
+        k,
+        v,
+        g,
+        b,
+        w,
+        initial_state: torch.Tensor | None = None,
+        return_state: bool = False,
+    ):
+        o, S = _delta_rule_recurrent(q, k, v, g, b, w, initial_state=initial_state)
+        if return_state:
+            return o, S
         return o
 
 def _chunk_decay_ops(gamma_r, e_r, k_r, q_r, lower_mask):
@@ -54,7 +89,21 @@ class GatedDeltaRuleChunkWise(nn.Module):
         super().__init__()
         self.chunk_size = chuck_size
 
-    def forward(self, q, k, v, g, b, w):
+    def forward(
+        self,
+        q,
+        k,
+        v,
+        g,
+        b,
+        w,
+        initial_state: torch.Tensor | None = None,
+        return_state: bool = False,
+    ):
+        # Fast O(1) recurrent step during single-token or tiny cached decode
+        if return_state and q.shape[2] <= 8:
+            return _delta_rule_recurrent(q, k, v, g, b, w, initial_state=initial_state)
+
         orig_dtype = q.dtype
         q = q.float() # upcast 
         k = k.float()
@@ -69,7 +118,11 @@ class GatedDeltaRuleChunkWise(nn.Module):
             q, k, v, g, b, w = [F.pad(t, (0, 0, 0, pad)) for t in (q, k, v, g, b, w)]
             T = T + pad
         num_chunks = T // self.chunk_size
-        S = torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
+        S = (
+            initial_state.float()
+            if initial_state is not None
+            else torch.zeros(B, H, d_head, d_head, device=q.device, dtype=torch.float32)
+        )
         eye = torch.eye(self.chunk_size, device=q.device, dtype=torch.float32)
 
         b_r = b.view(B, H, num_chunks, self.chunk_size, d_head)
@@ -119,7 +172,9 @@ class GatedDeltaRuleChunkWise(nn.Module):
             S = torch.exp(gamma_end[:, :, i].transpose(-1, -2)) * S + K_tail[:, :, i].transpose(-1, -2) @ D
 
         out = torch.cat(outs, dim=2)[:, :, :T_orig, :].to(orig_dtype) # downcast
-        return out 
+        if return_state:
+            return out, S
+        return out
 
 
 # BTD -> BTD
@@ -128,6 +183,7 @@ class GatedDeltaNet(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = d_model//num_heads
+        self.conv_kernel = conv_kernel
         self.allow_neg_eigval = allow_neg_eigval
 
         self.W_q = nn.Linear(d_model, d_model, bias=False)
@@ -165,7 +221,29 @@ class GatedDeltaNet(nn.Module):
         self.W_gate = nn.Linear(d_model, d_model, bias=False)
         self.W_out = nn.Linear(d_model, d_model, bias=False)
 
-    def forward(self, x:torch.Tensor):
+    @staticmethod
+    def _apply_cached_conv(
+        conv: nn.Conv1d,
+        x: torch.Tensor,
+        conv_state: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Apply causal depthwise Conv1d using & updating the rolling conv_state buffer."""
+        B, D, _T = x.shape
+        if conv_state is None:
+            return F.conv1d(x, conv.weight.to(x.dtype), conv.bias.to(x.dtype) if conv.bias is not None else None, padding=0, groups=D)
+        state_len = conv_state.shape[-1]
+        x_cat = torch.cat([conv_state[:B].to(x.dtype), x], dim=-1)
+        out = F.conv1d(
+            x_cat,
+            conv.weight.to(x.dtype),
+            conv.bias.to(x.dtype) if conv.bias is not None else None,
+            padding=0,
+            groups=D,
+        )
+        conv_state[:B].copy_(x_cat[..., -state_len:])
+        return out
+
+    def forward(self, x: torch.Tensor, delta_cache: "DeltaNetState | None" = None):
         (B, T, D) = x.shape
 
         q = self.W_q(x) # B, T, D
@@ -176,9 +254,14 @@ class GatedDeltaNet(nn.Module):
         k = torch.transpose(k, dim0=1, dim1=2)
         v = torch.transpose(v, dim0=1, dim1=2)
 
-        q_conv = self.conv_q(q)[..., :T] # B, D, T
-        k_conv = self.conv_k(k)[..., :T]
-        v_conv = self.conv_v(v)[..., :T]
+        if delta_cache is None:
+            q_conv = self.conv_q(q)[..., :T] # B, D, T
+            k_conv = self.conv_k(k)[..., :T]
+            v_conv = self.conv_v(v)[..., :T]
+        else:
+            q_conv = self._apply_cached_conv(self.conv_q, q, delta_cache.conv_q)
+            k_conv = self._apply_cached_conv(self.conv_k, k, delta_cache.conv_k)
+            v_conv = self._apply_cached_conv(self.conv_v, v, delta_cache.conv_v)
 
         q_conv = F.silu(q_conv)
         k_conv = F.silu(k_conv)
@@ -200,7 +283,21 @@ class GatedDeltaNet(nn.Module):
             b = b * 2.0
         w = F.sigmoid(self.W_w(x)).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
 
-        o = self.delta_logic(q_norm, k_norm, v_unnorm, g, b, w)
+        if delta_cache is None:
+            o = self.delta_logic(q_norm, k_norm, v_unnorm, g, b, w)
+        else:
+            o, S_next = self.delta_logic(
+                q_norm,
+                k_norm,
+                v_unnorm,
+                g,
+                b,
+                w,
+                initial_state=delta_cache.S[:B],
+                return_state=True,
+            )
+            delta_cache.S[:B].copy_(S_next)
+
         o_norm = torch.transpose(self.rmsnorm(o), dim0=1, dim1=2).reshape(B, T, D)
 
         gated_o = F.sigmoid(self.W_gate(x)) * o_norm
