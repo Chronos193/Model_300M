@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -11,8 +11,8 @@ class TrainingConfig:
     # ------------------------------------------------------------------
     # Run & Model Selection
     # ------------------------------------------------------------------
-    run_name: str = "medium_test"
-    model_preset: str = "medium"  # "small" | "medium" | "medium_high" | "full"
+    run_name: str = "full_run"
+    model_preset: str = "full"  # "small" | "medium" | "medium_high" | "full"
     loss_fused_lm: bool = True
     device: str = "cuda"  # "cuda" (auto-falls back to cpu if unavailable) | "cpu"
     seed: int = 42
@@ -24,14 +24,14 @@ class TrainingConfig:
     # Single dataset directory containing train_*.bin and val_*.bin shards.
     data_dir: str = "raw_data"
     # Optional weighted multi-dataset mix for full 300M pretraining on Colab/Drive:
-    #   dataset_weights = {
-    #       "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
-    #       "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
-    #       "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
-    #       "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
-    #   }
+    dataset_weights = {
+        "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
+        "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
+        "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
+        "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
+    }
     # When non-empty, overrides `data_dir`.
-    dataset_weights: dict[str, float] = field(default_factory=dict)
+    # dataset_weights: dict[str, float] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Batch Size, Gradient Accumulation & Training Horizon
@@ -49,7 +49,7 @@ class TrainingConfig:
     #   (on raw_data = 200M tokens -> ~3,051 optimizer steps at 65,536 tok/step).
     total_tokens: int | None = None
     num_epochs: float = 1.0
-    max_steps: int | None = 6000
+    max_steps: int | None = None
     training_steps: int = 50  # kept for src/model_300m/profile.py compatibility
 
     # ------------------------------------------------------------------
@@ -109,7 +109,7 @@ class TrainingConfig:
     # Crash-Safe Checkpointing (Colab / Google Drive Ready)
     # ------------------------------------------------------------------
     # Point to Drive on Colab, e.g. "/content/drive/MyDrive/model_300m_ckpts/medium_test".
-    checkpoint_dir: str = "checkpoints/medium_test"
+    checkpoint_dir: str = "/content/drive/MyDrive/model_300m_ckpts/full_model"
     resume_from_checkpoint: bool = (
         True  # automatically resumes from <checkpoint_dir>/latest.pt
     )

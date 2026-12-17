@@ -4,20 +4,22 @@ from dataclasses import dataclass
 @dataclass
 class ModelConfig:
     vocab_size: int = 49152
-    d_model: int = 1024
-    num_blocks: int = 8
-    num_q_heads: int = 16
-    num_kv_heads: int = 4
+    d_model: int = 640
+    num_blocks: int = 9  # 27 layers total (54 residual sublayers)
+    num_q_heads: int = 10  # head_dim = 64 (0.75 p-RoPE -> 48 rotated / 16 unrotated)
+    num_kv_heads: int = 5  # 2:1 GQA ratio, head_dim = 64
     max_context: int = 4096
     max_orig_context: int = 4096
     rope_frac: float = 0.75
-    num_heads_delta: int = 8
-    gate_rank_delta: int = 64
+    num_heads_delta: int = 5  # head_dim = 128 (matches your original 1024 / 8 = 128)
+    gate_rank_delta: int = (
+        48  # scaled proportionally from 64 (or keep 64 for +0.4M params)
+    )
     chunk_size_delta: int = 64
     conv_kernel_delta: int = 4
-    ff_frac: float = 2.5
+    ff_frac: float = 2.5  # d_ff = 1600 (exact multiple of 64)
     mlp_type: str = "swiglu"
-    nheads_router: int = 8
+    nheads_router: int = 5  # match num_heads_delta (or 10 if tied to num_q_heads)
     tie_embeddings: bool = True
     sublayers_per_block: int = 6
     loss_fused_lm: bool = True
