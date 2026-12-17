@@ -75,13 +75,13 @@ def small_config(**overrides) -> ModelConfig:
 
 def medium_config(**overrides) -> ModelConfig:
     kw = dict(
-        vocab_size=16384,  # divisible by 128; big enough to clearly show FLCE savings
+        vocab_size=49152,  # divisible by 128; big enough to clearly show FLCE savings
         d_model=256,
         num_blocks=2,
         num_q_heads=4,  # head_dim = 64
         num_kv_heads=2,  # 2:1 GQA
-        max_context=256,  # divisible by chunk_size_delta (64)
-        max_orig_context=256,
+        max_context=1024,  # divisible by chunk_size_delta (64)
+        max_orig_context=1024,
         rope_frac=0.75,
         num_heads_delta=4,  # delta head_dim = 64
         gate_rank_delta=16,

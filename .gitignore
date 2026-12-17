@@ -9,6 +9,9 @@ wheels/
 *.log
 *.json
 *.pickle
+*.bin
+*.jsonl
+checkpoints/
 
 # Virtual environments
 .venv

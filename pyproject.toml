@@ -5,11 +5,16 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "huggingface-hub>=2.7.0",
     "liger-kernel>=0.8.6",
+    "matplotlib>=3.11.2",
     "numpy>=2.5.4",
     "nvitop>=1.7.2",
+    "pyarrow>=26.0.1",
     "pytest>=9.2.0",
+    "requests>=2.34.2",
     "torch>=2.15.0",
+    "transformers>=5.27.1",
     "triton>=3.9.0",
 ]
 
