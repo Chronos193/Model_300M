@@ -275,6 +275,17 @@ def evaluate(
 # ---------------------------------------------------------------------------
 
 
+def clean_state_dict(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Return a clean state_dict with any `_orig_mod.` wrappers stripped (works with per-layer compile)."""
+    cleaned: dict[str, torch.Tensor] = {}
+    for k, v in module.state_dict().items():
+        new_k = k.replace("._orig_mod.", ".")
+        if new_k.startswith("_orig_mod."):
+            new_k = new_k[len("_orig_mod.") :]
+        cleaned[new_k] = v
+    return cleaned
+
+
 def build_checkpoint_payload(
     *,
     step: int,
@@ -291,7 +302,7 @@ def build_checkpoint_payload(
         "step": step,
         "tokens_seen": tokens_seen,
         "best_val_loss": best_val_loss,
-        "model": raw_model.state_dict(),
+        "model": clean_state_dict(raw_model),
         "optim_muon": optim_muon.state_dict(),
         "optim_adamw": optim_adamw.state_dict(),
         "loader_state": train_loader.state_dict(),
@@ -490,16 +501,29 @@ def train() -> None:
     # 3. Compile model & Muon step AFTER resume (never `reduce-overhead` on Muon).
     model: torch.nn.Module = raw_model
     if tcfg.compile_model and device.type == "cuda":
-        print(
-            f"[COMPILE] Compiling model (fullgraph={tcfg.compile_model_fullgraph}, "
-            f"mode='{tcfg.compile_model_mode}') ...",
-            flush=True,
-        )
-        model = torch.compile(
-            raw_model,
-            fullgraph=tcfg.compile_model_fullgraph,
-            mode=tcfg.compile_model_mode,
-        )
+        if tcfg.compile_per_layer:
+            print(
+                f"[COMPILE] Compiling {len(raw_model.layers)} blocks per-layer "
+                f"(fullgraph={tcfg.compile_model_fullgraph}, mode='{tcfg.compile_model_mode}') ...",
+                flush=True,
+            )
+            for idx in range(len(raw_model.layers)):
+                raw_model.layers[idx] = torch.compile(
+                    raw_model.layers[idx],
+                    fullgraph=tcfg.compile_model_fullgraph,
+                    mode=tcfg.compile_model_mode,
+                )
+        else:
+            print(
+                f"[COMPILE] Compiling full model (fullgraph={tcfg.compile_model_fullgraph}, "
+                f"mode='{tcfg.compile_model_mode}') ...",
+                flush=True,
+            )
+            model = torch.compile(
+                raw_model,
+                fullgraph=tcfg.compile_model_fullgraph,
+                mode=tcfg.compile_model_mode,
+            )
     if tcfg.compile_muon and device.type == "cuda":
         assert tcfg.compile_muon_mode != "reduce-overhead"
         print(f"[COMPILE] Compiling Muon step (mode='{tcfg.compile_muon_mode}') ...", flush=True)

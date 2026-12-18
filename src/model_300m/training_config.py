@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -24,14 +24,14 @@ class TrainingConfig:
     # Single dataset directory containing train_*.bin and val_*.bin shards.
     data_dir: str = "raw_data"
     # Optional weighted multi-dataset mix for full 300M pretraining on Colab/Drive:
-    dataset_weights = {
-        "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
-        "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
-        "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
-        "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
-    }
+    # dataset_weights = {
+    #     "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
+    #     "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
+    #     "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
+    #     "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
+    # }
     # When non-empty, overrides `data_dir`.
-    # dataset_weights: dict[str, float] = field(default_factory=dict)
+    dataset_weights: dict[str, float] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Batch Size, Gradient Accumulation & Training Horizon
@@ -50,7 +50,7 @@ class TrainingConfig:
     total_tokens: int | None = None
     num_epochs: float = 1.0
     max_steps: int | None = None
-    training_steps: int = 50  # kept for src/model_300m/profile.py compatibility
+    training_steps: int = 20  # kept for src/model_300m/profile.py compatibility
 
     # ------------------------------------------------------------------
     # Optimizers (Muon for 2D hidden matrices + AdamW for embeddings/norms/1D)
@@ -79,13 +79,14 @@ class TrainingConfig:
     # Optional explicit WSD-S decay windows: tuple of (D_i, T_i) step pairs (1-indexed).
     # On D_i < step <= T_i, LR decays from peak -> min via 1/lr linear interpolation.
     # Leave empty () to automatically place one decay window over the final `decay_frac`.
-    wsd_decay_windows: tuple[tuple[int, int], ...] = ((2746, 3051), (5400, 6000))
+    wsd_decay_windows: tuple[tuple[int, int], ...] = ()
 
     # ------------------------------------------------------------------
     # Precision & Compilation
     # ------------------------------------------------------------------
     use_bf16: bool = True
     compile_model: bool = True
+    compile_per_layer: bool = True  # compiles each block separately (dramatically faster compile & lower RAM)
     compile_model_fullgraph: bool = True
     compile_model_mode: str = "default"  # safe with grad accumulation and eval
     compile_muon: bool = True
@@ -109,13 +110,14 @@ class TrainingConfig:
     # Crash-Safe Checkpointing (Colab / Google Drive Ready)
     # ------------------------------------------------------------------
     # Point to Drive on Colab, e.g. "/content/drive/MyDrive/model_300m_ckpts/medium_test".
-    checkpoint_dir: str = "/content/drive/MyDrive/model_300m_ckpts/full_model"
+    # checkpoint_dir: str = "/content/drive/MyDrive/model_160m_ckpts/full_model"
+    checkpoint_dir: str = "model_160m_ckpts/full_model"
     resume_from_checkpoint: bool = (
         True  # automatically resumes from <checkpoint_dir>/latest.pt
     )
     checkpoint_interval: int = 200  # save checkpoint every N optimizer steps
     checkpoint_minutes: float = (
-        60.0  # also save if N minutes passed since last save (Colab protection)
+        30.0  # also save if N minutes passed since last save (Colab protection)
     )
     save_milestone_at_decay_end: bool = (
         True  # permanently keep checkpoint at every WSD-S endpoint T_i

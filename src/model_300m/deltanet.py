@@ -83,6 +83,126 @@ def _chunk_decay_ops(gamma_r, e_r, k_r, q_r, lower_mask):
     P = (q_r.unsqueeze(-2) * decay * k_col).sum(dim=-1)
     return temp, P
 
+
+@torch.library.custom_op("model_300m::delta_chunk_scan", mutates_args=())
+def _delta_chunk_scan_op(
+    U: torch.Tensor,
+    Y: torch.Tensor,
+    Q_bar: torch.Tensor,
+    P: torch.Tensor,
+    gamma_end: torch.Tensor,
+    K_tail: torch.Tensor,
+    S0: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Opaque chunk-recurrence scan so torch.compile never unrolls `num_chunks` cuBLAS GEMMs."""
+    B, H, C, L, d = U.shape
+    decay_all = torch.exp(gamma_end)
+    O = torch.empty((B, H, C, L, d), device=U.device, dtype=U.dtype)
+    S_hist = torch.empty((C, B, H, d, d), device=U.device, dtype=U.dtype)
+    D_hist = torch.empty((C, B, H, L, d), device=U.device, dtype=U.dtype)
+
+    S = S0
+    for i in range(C):
+        S_hist[i] = S
+        D = U[:, :, i] - Y[:, :, i] @ S
+        D_hist[i] = D
+        O[:, :, i] = Q_bar[:, :, i] @ S + P[:, :, i] @ D
+        S = decay_all[:, :, i].transpose(-1, -2) * S + K_tail[:, :, i].transpose(-1, -2) @ D
+
+    return O, S, S_hist, D_hist
+
+
+@_delta_chunk_scan_op.register_fake
+def _delta_chunk_scan_fake(U, Y, Q_bar, P, gamma_end, K_tail, S0):
+    B, H, C, L, d = U.shape
+    return (
+        torch.empty((B, H, C, L, d), device=U.device, dtype=U.dtype),
+        torch.empty((B, H, d, d), device=U.device, dtype=U.dtype),
+        torch.empty((C, B, H, d, d), device=U.device, dtype=U.dtype),
+        torch.empty((C, B, H, L, d), device=U.device, dtype=U.dtype),
+    )
+
+
+@torch.library.custom_op("model_300m::delta_chunk_scan_bwd", mutates_args=())
+def _delta_chunk_scan_bwd_op(
+    dO: torch.Tensor,
+    dS_final: torch.Tensor,
+    Y: torch.Tensor,
+    Q_bar: torch.Tensor,
+    P: torch.Tensor,
+    gamma_end: torch.Tensor,
+    K_tail: torch.Tensor,
+    S_hist: torch.Tensor,
+    D_hist: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, H, C, L, d = Y.shape
+    decay_all = torch.exp(gamma_end)
+    dU = torch.empty_like(Y)
+    dY = torch.empty_like(Y)
+    dQ_bar = torch.empty_like(Q_bar)
+    dP = torch.empty_like(P)
+    dgamma_end = torch.empty_like(gamma_end)
+    dK_tail = torch.empty_like(K_tail)
+    dS = dS_final.clone()
+
+    for i in range(C - 1, -1, -1):
+        S_i = S_hist[i]
+        D_i = D_hist[i]
+        dO_i = dO[:, :, i]
+        dec_t = decay_all[:, :, i].transpose(-1, -2)
+
+        dK_tail[:, :, i] = D_i @ dS.transpose(-1, -2)
+        dD = K_tail[:, :, i] @ dS
+        dgamma_end[:, :, i] = (dec_t * dS * S_i).sum(dim=-1, keepdim=True).transpose(-1, -2)
+        dS_i = dec_t * dS
+
+        dQ_bar[:, :, i] = dO_i @ S_i.transpose(-1, -2)
+        dS_i = dS_i + Q_bar[:, :, i].transpose(-1, -2) @ dO_i
+        dP[:, :, i] = dO_i @ D_i.transpose(-1, -2)
+        dD = dD + P[:, :, i].transpose(-1, -2) @ dO_i
+
+        dU[:, :, i] = dD
+        dY[:, :, i] = -(dD @ S_i.transpose(-1, -2))
+        dS = dS_i - Y[:, :, i].transpose(-1, -2) @ dD
+
+    return dU, dY, dQ_bar, dP, dgamma_end, dK_tail, dS
+
+
+@_delta_chunk_scan_bwd_op.register_fake
+def _delta_chunk_scan_bwd_fake(dO, dS_final, Y, Q_bar, P, gamma_end, K_tail, S_hist, D_hist):
+    return (
+        torch.empty_like(Y),
+        torch.empty_like(Y),
+        torch.empty_like(Q_bar),
+        torch.empty_like(P),
+        torch.empty_like(gamma_end),
+        torch.empty_like(K_tail),
+        torch.empty_like(dS_final),
+    )
+
+
+def _delta_chunk_scan_setup(ctx, inputs, output):
+    _U, Y, Q_bar, P, gamma_end, K_tail, _S0 = inputs
+    _O, _S, S_hist, D_hist = output
+    ctx.save_for_backward(Y, Q_bar, P, gamma_end, K_tail, S_hist, D_hist)
+
+
+def _delta_chunk_scan_autograd_bwd(ctx, dO, dS_final, _dS_hist, _dD_hist):
+    Y, Q_bar, P, gamma_end, K_tail, S_hist, D_hist = ctx.saved_tensors
+    if dO is None:
+        dO = torch.zeros_like(Y)
+    if dS_final is None:
+        B, H, _C, _L, d = Y.shape
+        dS_final = torch.zeros((B, H, d, d), device=Y.device, dtype=Y.dtype)
+    return _delta_chunk_scan_bwd_op(
+        dO, dS_final, Y, Q_bar, P, gamma_end, K_tail, S_hist, D_hist
+    )
+
+
+_delta_chunk_scan_op.register_autograd(
+    _delta_chunk_scan_autograd_bwd, setup_context=_delta_chunk_scan_setup
+)
+
 # B, num_heads, T, head_dim
 class GatedDeltaRuleChunkWise(nn.Module):
     def __init__(self, chuck_size:int):
@@ -162,16 +282,8 @@ class GatedDeltaRuleChunkWise(nn.Module):
         gamma_end = gamma_r[:, :, :, -1:, :]
         K_tail = torch.exp(gamma_end - gamma_r) * k_r # (B, H, self.chunk_size, d_head)
 
-        outs= []
-        for i in range(num_chunks):
-            D = U[:, :, i] - Y[:, :, i] @ S
-
-            O_chunk = Q_bar[:, :, i] @ S + P[:, :, i] @ D
-            outs.append(O_chunk)
-
-            S = torch.exp(gamma_end[:, :, i].transpose(-1, -2)) * S + K_tail[:, :, i].transpose(-1, -2) @ D
-
-        out = torch.cat(outs, dim=2)[:, :, :T_orig, :].to(orig_dtype) # downcast
+        O_chunks, S, _, _ = _delta_chunk_scan_op(U, Y, Q_bar, P, gamma_end, K_tail, S)
+        out = O_chunks.reshape(B, H, T, d_head)[:, :, :T_orig, :].to(orig_dtype) # downcast
         if return_state:
             return out, S
         return out
