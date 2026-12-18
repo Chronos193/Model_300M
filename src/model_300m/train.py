@@ -502,9 +502,21 @@ def train() -> None:
     model: torch.nn.Module = raw_model
     if tcfg.compile_model and device.type == "cuda":
         if tcfg.compile_per_layer:
+            # All Layer blocks share Layer.forward.__code__, but receive different
+            # len(blocks) = 1..num_blocks (x2 for train & no_grad eval). Raise Dynamo's
+            # default limit of 8 so num_blocks > 8 never hits FailOnRecompileLimitHit.
+            needed_limit = max(64, len(raw_model.layers) * 4 + 16)
+            torch._dynamo.config.recompile_limit = max(
+                torch._dynamo.config.recompile_limit, needed_limit
+            )
+            if hasattr(torch._dynamo.config, "cache_size_limit"):
+                torch._dynamo.config.cache_size_limit = max(
+                    torch._dynamo.config.cache_size_limit, needed_limit
+                )
             print(
                 f"[COMPILE] Compiling {len(raw_model.layers)} blocks per-layer "
-                f"(fullgraph={tcfg.compile_model_fullgraph}, mode='{tcfg.compile_model_mode}') ...",
+                f"(fullgraph={tcfg.compile_model_fullgraph}, mode='{tcfg.compile_model_mode}', "
+                f"recompile_limit={torch._dynamo.config.recompile_limit}) ...",
                 flush=True,
             )
             for idx in range(len(raw_model.layers)):
