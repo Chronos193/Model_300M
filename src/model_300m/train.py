@@ -22,6 +22,12 @@ from __future__ import annotations
 import json
 import math
 import os
+
+# CACHE_ROOT = "/content/drive/MyDrive/model_160m_ckpts/torch_cache"
+# os.environ["TORCHINDUCTOR_CACHE_DIR"] = f"{CACHE_ROOT}/inductor"
+# os.environ["TRITON_CACHE_DIR"] = f"{CACHE_ROOT}/triton"
+# os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
+# os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import random
 import shutil
 import signal
@@ -40,7 +46,6 @@ from .dataloader import MixedTrainLoader, ValidationLoader, build_dataloaders
 from .model import Model
 from .scheduler import WSDSScheduler
 from .training_config import TrainingConfig
-
 
 # ---------------------------------------------------------------------------
 # Helpers: seeding, model selection, atomic Colab-safe I/O
@@ -209,7 +214,9 @@ def compute_loss(
         assert loss_fn is not None
         h = model(x)
         # Detach lm_head.weight in eval so Liger FLCE skips gradient buffers completely.
-        lm_weight = raw_model.lm_head.weight.detach() if eval_mode else raw_model.lm_head.weight
+        lm_weight = (
+            raw_model.lm_head.weight.detach() if eval_mode else raw_model.lm_head.weight
+        )
         return loss_fn(lm_weight, h.reshape(-1, h.size(-1)), y.reshape(-1))
     _, loss = model(x, y)
     return loss
@@ -412,7 +419,10 @@ def train() -> None:
 
     # Guard against unmounted Google Drive when saving checkpoints on Colab.
     ckpt_dir = Path(tcfg.checkpoint_dir)
-    if str(ckpt_dir).startswith("/content/drive") and not Path("/content/drive/MyDrive").exists():
+    if (
+        str(ckpt_dir).startswith("/content/drive")
+        and not Path("/content/drive/MyDrive").exists()
+    ):
         raise RuntimeError(
             "checkpoint_dir points to /content/drive, but Google Drive is not mounted.\n"
             "Mount Drive first: from google.colab import drive; drive.mount('/content/drive')"
@@ -460,13 +470,23 @@ def train() -> None:
     raw_model = Model(cfg).to(device)
     optim_muon, optim_adamw = build_optimizers(raw_model, tcfg, device)
     optimizers = (optim_muon, optim_adamw)
-    loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=-100) if cfg.loss_fused_lm else None
+    loss_fn = (
+        LigerFusedLinearCrossEntropyLoss(ignore_index=-100)
+        if cfg.loss_fused_lm
+        else None
+    )
 
     if tcfg.list_params:
-        trainable_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
+        trainable_params = sum(
+            p.numel() for p in raw_model.parameters() if p.requires_grad
+        )
         non_embed_params = trainable_params - raw_model.embed_tokens.weight.numel()
-        muon_count = sum(p.numel() for g in optim_muon.param_groups for p in g["params"])
-        adamw_count = sum(p.numel() for g in optim_adamw.param_groups for p in g["params"])
+        muon_count = sum(
+            p.numel() for g in optim_muon.param_groups for p in g["params"]
+        )
+        adamw_count = sum(
+            p.numel() for g in optim_adamw.param_groups for p in g["params"]
+        )
         print(f"Unique Trainable: {trainable_params / 1e6:.2f}M", flush=True)
         print(f"Non-Embedding:    {non_embed_params / 1e6:.2f}M", flush=True)
         print(
@@ -538,7 +558,10 @@ def train() -> None:
             )
     if tcfg.compile_muon and device.type == "cuda":
         assert tcfg.compile_muon_mode != "reduce-overhead"
-        print(f"[COMPILE] Compiling Muon step (mode='{tcfg.compile_muon_mode}') ...", flush=True)
+        print(
+            f"[COMPILE] Compiling Muon step (mode='{tcfg.compile_muon_mode}') ...",
+            flush=True,
+        )
         optim_muon.step = torch.compile(optim_muon.step, mode=tcfg.compile_muon_mode)  # type: ignore[method-assign]
 
     # Print run summary banner.
@@ -559,7 +582,8 @@ def train() -> None:
         f"Peak LR: muon={tcfg.muon_lr:.2e} | adamw={tcfg.learning_rate:.2e} | "
         f"wd={tcfg.weight_decay} | grad_clip={tcfg.grad_clip}\n"
         f"Checkpoints: {ckpt_dir} (every {tcfg.checkpoint_interval} steps or {tcfg.checkpoint_minutes:.0f} min)\n"
-        + "=" * 78 + "\n",
+        + "=" * 78
+        + "\n",
         flush=True,
     )
 
@@ -586,7 +610,9 @@ def train() -> None:
 
     # 5. Optional baseline evaluation at step 0 before training starts.
     if start_step == 0 and tcfg.eval_at_step_zero and val_loaders:
-        val_losses = evaluate(model, raw_model, loss_fn, val_loaders, tcfg, device, use_bf16)
+        val_losses = evaluate(
+            model, raw_model, loss_fn, val_loaders, tcfg, device, use_bf16
+        )
         overall_val = val_losses.get("overall", float("inf"))
         ppl = math.exp(min(overall_val, 20.0))
         print(f"[VAL] step=0 | val_loss={overall_val:.4f} | ppl={ppl:.2f}", flush=True)
@@ -645,7 +671,9 @@ def train() -> None:
 
             if tcfg.grad_clip > 0.0:
                 grad_norm = float(
-                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), tcfg.grad_clip).item()
+                    torch.nn.utils.clip_grad_norm_(
+                        raw_model.parameters(), tcfg.grad_clip
+                    ).item()
                 )
             else:
                 grad_norm = 0.0
@@ -664,7 +692,12 @@ def train() -> None:
             is_boundary = tcfg.eval_at_decay_boundaries and (
                 scheduler.is_decay_start(step) or scheduler.is_decay_end(step)
             )
-            if step % tcfg.log_interval == 0 or step == start_step + 1 or is_final or is_boundary:
+            if (
+                step % tcfg.log_interval == 0
+                or step == start_step + 1
+                or is_final
+                or is_boundary
+            ):
                 now = time.time()
                 dt = max(now - last_log_time, 1e-6)
                 tok_per_sec = log_tokens / dt
@@ -735,7 +768,9 @@ def train() -> None:
                         "val_loss": overall_val,
                         "best_val_loss": best_val_loss,
                         "ppl": ppl,
-                        "per_dataset": {k: v for k, v in val_losses.items() if k != "overall"},
+                        "per_dataset": {
+                            k: v for k, v in val_losses.items() if k != "overall"
+                        },
                         "time": time.time(),
                     },
                 )
@@ -746,10 +781,21 @@ def train() -> None:
             # --- Checkpointing ---
             elapsed_min = (time.time() - last_ckpt_time) / 60.0
             is_periodic = step % tcfg.checkpoint_interval == 0
-            is_time_ckpt = tcfg.checkpoint_minutes > 0 and elapsed_min >= tcfg.checkpoint_minutes
-            is_milestone = tcfg.save_milestone_at_decay_end and scheduler.is_decay_end(step)
+            is_time_ckpt = (
+                tcfg.checkpoint_minutes > 0 and elapsed_min >= tcfg.checkpoint_minutes
+            )
+            is_milestone = tcfg.save_milestone_at_decay_end and scheduler.is_decay_end(
+                step
+            )
 
-            if is_periodic or is_time_ckpt or is_milestone or is_new_best or is_final or stop_requested:
+            if (
+                is_periodic
+                or is_time_ckpt
+                or is_milestone
+                or is_new_best
+                or is_final
+                or stop_requested
+            ):
                 payload = build_checkpoint_payload(
                     step=step,
                     tokens_seen=tokens_seen,
@@ -774,7 +820,10 @@ def train() -> None:
                 log_tokens = 0
 
             if stop_requested:
-                print(f"[EXIT] Cleanly stopped after checkpointing step={step}.", flush=True)
+                print(
+                    f"[EXIT] Cleanly stopped after checkpointing step={step}.",
+                    flush=True,
+                )
                 return
 
         print(
