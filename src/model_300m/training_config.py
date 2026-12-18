@@ -22,14 +22,14 @@ class TrainingConfig:
     # Data Paths
     # ------------------------------------------------------------------
     # Single dataset directory containing train_*.bin and val_*.bin shards.
-    data_dir: str = "raw_data"
+    # data_dir: str = "raw_data"
     # Optional weighted multi-dataset mix for full 300M pretraining on Colab/Drive:
-    # dataset_weights = {
-    #     "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
-    #     "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
-    #     "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
-    #     "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
-    # }
+    dataset_weights = {
+        "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
+        "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
+        "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
+        "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
+    }
     # When non-empty, overrides `data_dir`.
     dataset_weights: dict[str, float] = field(default_factory=dict)
 
@@ -39,7 +39,7 @@ class TrainingConfig:
     # Effective tokens per optimizer step = batch_size * grad_accum_steps * max_context.
     # For medium_config (max_context=256): 32 * 8 * 256 = 65,536 tokens/step.
     # Gradient accumulation runs Muon 8x less often while keeping VRAM small.
-    batch_size: int = 8
+    batch_size: int = 16
     grad_accum_steps: int = 8
 
     # Training horizon:
@@ -86,7 +86,9 @@ class TrainingConfig:
     # ------------------------------------------------------------------
     use_bf16: bool = True
     compile_model: bool = True
-    compile_per_layer: bool = True  # compiles each block separately (dramatically faster compile & lower RAM)
+    compile_per_layer: bool = (
+        True  # compiles each block separately (dramatically faster compile & lower RAM)
+    )
     compile_model_fullgraph: bool = True
     compile_model_mode: str = "default"  # safe with grad accumulation and eval
     compile_muon: bool = True
@@ -110,8 +112,8 @@ class TrainingConfig:
     # Crash-Safe Checkpointing (Colab / Google Drive Ready)
     # ------------------------------------------------------------------
     # Point to Drive on Colab, e.g. "/content/drive/MyDrive/model_300m_ckpts/medium_test".
-    # checkpoint_dir: str = "/content/drive/MyDrive/model_160m_ckpts/full_model"
-    checkpoint_dir: str = "model_160m_ckpts/full_model"
+    checkpoint_dir: str = "/content/drive/MyDrive/model_160m_ckpts/full_model"
+    # checkpoint_dir: str = "model_160m_ckpts/full_model"
     resume_from_checkpoint: bool = (
         True  # automatically resumes from <checkpoint_dir>/latest.pt
     )
