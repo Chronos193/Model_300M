@@ -7,7 +7,7 @@ Features:
   - WSD-S learning rate schedule (Wen et al., 2024; inverse-proportional decay Eq. 8,
     supports both single-budget runs and multi-stage continual pretraining)
   - Gradient accumulation (reduces Muon Newton-Schulz step frequency & VRAM)
-  - Muon (2D hidden weights, NEVER compiled with `reduce-overhead`) + AdamW (embeddings/1D/norms)
+  - Muon (2D hidden weights, eager) + AdamW (embeddings/1D/norms)
   - LigerFusedLinearCrossEntropyLoss + bfloat16 autocast
   - Colab / Google Drive crash-safe atomic checkpointing (step-based, time-based,
     WSD-S decay-endpoint milestones, best-val tracking, and SIGINT/SIGTERM emergency saves)
@@ -23,11 +23,6 @@ import json
 import math
 import os
 
-# CACHE_ROOT = "/content/drive/MyDrive/model_160m_ckpts/torch_cache"
-# os.environ["TORCHINDUCTOR_CACHE_DIR"] = f"{CACHE_ROOT}/inductor"
-# os.environ["TRITON_CACHE_DIR"] = f"{CACHE_ROOT}/triton"
-# os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
-# os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import random
 import shutil
 import signal
@@ -37,12 +32,22 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+# Configure persistent torch.compile / Triton caches on Google Drive BEFORE importing torch.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if Path("/content/drive/MyDrive").exists():
+    CACHE_ROOT = "/content/drive/MyDrive/model_160m_ckpts/torch_cache"
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", f"{CACHE_ROOT}/inductor")
+    os.environ.setdefault("TRITON_CACHE_DIR", f"{CACHE_ROOT}/triton")
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+    Path(os.environ["TRITON_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+
 import numpy as np
 import torch
 from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 
 from .config import ModelConfig, medium_config, medium_high_config, small_config
-from .dataloader import MixedTrainLoader, ValidationLoader, build_dataloaders
+from .dataloader import MixedTrainLoader, ValidationLoader, build_dataloaders, format_tokens
 from .model import Model
 from .scheduler import WSDSScheduler
 from .training_config import TrainingConfig
@@ -301,7 +306,8 @@ def build_checkpoint_payload(
     raw_model: Model,
     optim_muon: torch.optim.Optimizer,
     optim_adamw: torch.optim.Optimizer,
-    train_loader: MixedTrainLoader,
+    stable_loader: MixedTrainLoader,
+    decay_loader: MixedTrainLoader | None,
     cfg: ModelConfig,
     tcfg: TrainingConfig,
 ) -> dict[str, Any]:
@@ -312,7 +318,8 @@ def build_checkpoint_payload(
         "model": clean_state_dict(raw_model),
         "optim_muon": optim_muon.state_dict(),
         "optim_adamw": optim_adamw.state_dict(),
-        "loader_state": train_loader.state_dict(),
+        "stable_loader_state": stable_loader.state_dict(),
+        "decay_loader_state": decay_loader.state_dict() if decay_loader is not None else None,
         "rng_state": capture_rng_state(),
         "model_config": asdict(cfg),
         "training_config": asdict(tcfg),
@@ -361,7 +368,8 @@ def try_resume(
     raw_model: Model,
     optim_muon: torch.optim.Optimizer,
     optim_adamw: torch.optim.Optimizer,
-    train_loader: MixedTrainLoader,
+    stable_loader: MixedTrainLoader,
+    decay_loader: MixedTrainLoader | None,
     tcfg: TrainingConfig,
     device: torch.device,
 ) -> tuple[int, int, float]:
@@ -383,8 +391,14 @@ def try_resume(
     for g in optim_adamw.param_groups:
         g["initial_lr"] = float(tcfg.learning_rate)
 
-    if "loader_state" in ckpt:
-        train_loader.load_state_dict(ckpt["loader_state"])
+    if "stable_loader_state" in ckpt:
+        stable_loader.load_state_dict(ckpt["stable_loader_state"])
+    elif "loader_state" in ckpt:
+        stable_loader.load_state_dict(ckpt["loader_state"])
+
+    if decay_loader is not None and ckpt.get("decay_loader_state") is not None:
+        decay_loader.load_state_dict(ckpt["decay_loader_state"])
+
     if "rng_state" in ckpt:
         restore_rng_state(ckpt["rng_state"])
 
@@ -431,25 +445,41 @@ def train() -> None:
     metrics_path = ckpt_dir / tcfg.metrics_filename
 
     # 1. Build memmap dataloaders (seq_len = cfg.max_context -> exact multiple of chunk_size_delta).
-    train_loader, val_loaders = build_dataloaders(
+    stable_loader, decay_loader, val_loaders = build_dataloaders(
+        stable_datasets=tcfg.stable_datasets,
+        decay_datasets=tcfg.decay_datasets,
         data_dir=tcfg.data_dir,
-        dataset_weights=tcfg.dataset_weights,
         seq_len=cfg.max_context,
         batch_size=tcfg.batch_size,
         vocab_size=cfg.vocab_size,
         seed=tcfg.seed,
         pin_memory=(device.type == "cuda"),
+        stage_to_local=tcfg.stage_shards_to_local,
+        stage_dir=tcfg.shard_stage_dir,
     )
 
     tokens_per_micro = tcfg.batch_size * cfg.max_context
     tokens_per_step = tokens_per_micro * tcfg.grad_accum_steps
 
-    if tcfg.max_steps is not None:
+    decay_windows = tcfg.wsd_decay_windows
+    if decay_loader is not None:
+        stable_steps = max(1, stable_loader.target_total_tokens // tokens_per_step)
+        decay_steps = max(1, decay_loader.target_total_tokens // tokens_per_step)
+        total_steps = (
+            int(tcfg.max_steps)
+            if tcfg.max_steps is not None
+            else (stable_steps + decay_steps)
+        )
+        if not decay_windows and total_steps > stable_steps:
+            decay_windows = ((stable_steps, total_steps),)
+    elif tcfg.max_steps is not None:
         total_steps = int(tcfg.max_steps)
+    elif tcfg.stable_datasets:
+        total_steps = max(1, stable_loader.target_total_tokens // tokens_per_step)
     elif tcfg.total_tokens is not None:
         total_steps = max(1, tcfg.total_tokens // tokens_per_step)
     else:
-        target_tokens = int(round(train_loader.total_tokens * tcfg.num_epochs))
+        target_tokens = int(round(stable_loader.total_tokens * tcfg.num_epochs))
         total_steps = max(1, target_tokens // tokens_per_step)
 
     warmup_steps = (
@@ -463,7 +493,7 @@ def train() -> None:
         warmup_steps=warmup_steps,
         min_lr_ratio=tcfg.min_lr_ratio,
         decay_frac=tcfg.decay_frac,
-        decay_windows=tcfg.wsd_decay_windows,
+        decay_windows=decay_windows,
     )
 
     # 2. Build model & optimizers (resume BEFORE torch.compile to avoid recompilation).
@@ -499,7 +529,8 @@ def train() -> None:
         raw_model=raw_model,
         optim_muon=optim_muon,
         optim_adamw=optim_adamw,
-        train_loader=train_loader,
+        stable_loader=stable_loader,
+        decay_loader=decay_loader,
         tcfg=tcfg,
         device=device,
     )
@@ -518,7 +549,7 @@ def train() -> None:
         encoding="utf-8",
     )
 
-    # 3. Compile model & Muon step AFTER resume (never `reduce-overhead` on Muon).
+    # 3. Compile model AFTER resume (Muon stays eager — compiling it triggers LR-guard recompiles).
     model: torch.nn.Module = raw_model
     if tcfg.compile_model and device.type == "cuda":
         if tcfg.compile_per_layer:
@@ -556,13 +587,6 @@ def train() -> None:
                 fullgraph=tcfg.compile_model_fullgraph,
                 mode=tcfg.compile_model_mode,
             )
-    if tcfg.compile_muon and device.type == "cuda":
-        assert tcfg.compile_muon_mode != "reduce-overhead"
-        print(
-            f"[COMPILE] Compiling Muon step (mode='{tcfg.compile_muon_mode}') ...",
-            flush=True,
-        )
-        optim_muon.step = torch.compile(optim_muon.step, mode=tcfg.compile_muon_mode)  # type: ignore[method-assign]
 
     # Print run summary banner.
     val_summary = (
@@ -570,10 +594,17 @@ def train() -> None:
         if val_loaders
         else "none"
     )
+    decay_line = (
+        f"Decay data ({format_tokens(decay_loader.target_total_tokens)}): [{decay_loader.summary()}]\n"
+        if decay_loader is not None
+        else "Decay data: (reusing stable_datasets)\n"
+    )
     print(
         "\n" + "=" * 78 + "\n"
         f"Run: {tcfg.run_name} | preset={tcfg.model_preset} | device={device} | bf16={use_bf16}\n"
-        f"Data: train={train_loader.total_tokens / 1e6:.1f}M tok | val=[{val_summary}]\n"
+        f"Stable data ({format_tokens(stable_loader.target_total_tokens)}): [{stable_loader.summary()}]\n"
+        f"{decay_line}"
+        f"Val data: [{val_summary}]\n"
         f"Batch: micro={tcfg.batch_size} x accum={tcfg.grad_accum_steps} x ctx={cfg.max_context} "
         f"= {tokens_per_step:,} tok/step\n"
         f"Horizon: step {start_step:,} -> {total_steps:,} ({total_steps * tokens_per_step / 1e6:.1f}M tok)\n"
@@ -645,8 +676,14 @@ def train() -> None:
 
             accum_loss = torch.zeros((), device=device, dtype=torch.float32)
 
+            active_loader = (
+                decay_loader
+                if (decay_loader is not None and phase == "decay")
+                else stable_loader
+            )
+
             for _ in range(tcfg.grad_accum_steps):
-                x, y = train_loader.next_batch()
+                x, y = active_loader.next_batch()
                 x = x.to(device, non_blocking=(device.type == "cuda"))
                 y = y.to(device, non_blocking=(device.type == "cuda"))
 
@@ -803,7 +840,8 @@ def train() -> None:
                     raw_model=raw_model,
                     optim_muon=optim_muon,
                     optim_adamw=optim_adamw,
-                    train_loader=train_loader,
+                    stable_loader=stable_loader,
+                    decay_loader=decay_loader,
                     cfg=cfg,
                     tcfg=tcfg,
                 )
@@ -845,7 +883,8 @@ def train() -> None:
                 raw_model=raw_model,
                 optim_muon=optim_muon,
                 optim_adamw=optim_adamw,
-                train_loader=train_loader,
+                stable_loader=stable_loader,
+                decay_loader=decay_loader,
                 cfg=cfg,
                 tcfg=tcfg,
             )

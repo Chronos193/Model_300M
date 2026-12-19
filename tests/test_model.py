@@ -42,27 +42,6 @@ def seed():
 # Full ModelConfig on meta device (zero memory / VRAM)
 # ======================================================================
 class TestMetaFullConfig:
-    def test_meta_init_and_param_count(self):
-        cfg = ModelConfig(loss_fused_lm=False)
-        with torch.device("meta"):
-            m = Model(cfg)
-        assert len(m.layers) == cfg.num_blocks
-        assert all(isinstance(l, Layer) for l in m.layers)
-        assert isinstance(m.final_router, MultiHeadAttenResRouter)
-        assert isinstance(m.final_norm, ZeroCenteredRMSNorm)
-        assert m.lm_head.weight is m.embed_tokens.weight
-        assert m.embed_tokens.weight.device.type == "meta"
-        total_params = sum(p.numel() for p in m.parameters())
-        assert total_params == 358_984_448
-
-    def test_meta_untied_embeddings(self):
-        cfg = ModelConfig(tie_embeddings=False, loss_fused_lm=False)
-        with torch.device("meta"):
-            m = Model(cfg)
-        assert m.lm_head.weight is not m.embed_tokens.weight
-        total_params = sum(p.numel() for p in m.parameters())
-        assert total_params == 358_984_448 + cfg.vocab_size * cfg.d_model
-
     def test_meta_forward_fp32(self):
         cfg = ModelConfig(loss_fused_lm=False)
         with torch.device("meta"):

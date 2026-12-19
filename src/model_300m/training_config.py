@@ -19,34 +19,46 @@ class TrainingConfig:
     list_params: bool = True
 
     # ------------------------------------------------------------------
-    # Data Paths
+    # Data Paths (Warmup+Stable Phase & Optional Decay Phase)
     # ------------------------------------------------------------------
-    # Single dataset directory containing train_*.bin and val_*.bin shards.
-    # data_dir: str = "raw_data"
-    # Optional weighted multi-dataset mix for full 300M pretraining on Colab/Drive:
-    dataset_weights = {
-        "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": 0.40,
-        "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": 0.15,
-        "/content/drive/MyDrive/model_300m_data/stack_edu_python": 0.35,
-        "/content/drive/MyDrive/model_300m_data/finemath_4plus": 0.10,
-    }
-    # When non-empty, overrides `data_dir`.
-    dataset_weights: dict[str, float] = field(default_factory=dict)
+    # Token budget per folder: accepts ints (e.g. 200_000_000) or strings like "500K", "10M", "1.5B", "4B".
+    # Example for a 10B-token Colab run:
+    stable_datasets: dict[str, int | str] = field(
+        default_factory=lambda: {
+            "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": "4B",
+            "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": "1.5B",
+            "/content/drive/MyDrive/model_300m_data/stack_edu_python": "3.5B",
+            "/content/drive/MyDrive/model_300m_data/finemath_4plus": "1B",
+        }
+    )
+    # Optional high-quality datasets used ONLY during the WSD-S decay phase.
+    # When non-empty, total_steps = stable_steps + decay_steps and the decay window is placed
+    # automatically over the final `decay_steps` (unless `wsd_decay_windows` is set explicitly).
+    # Leave empty {} to reuse `stable_datasets` during decay as well.
+    decay_datasets: dict[str, int | str] = field(default_factory=dict)
+
+    # Fallback single folder (only used when `stable_datasets` is empty {}).
+    data_dir: str = "raw_data"
+
+    # Stage Google Drive shards to local SSD before memmapping (eliminates Drive FUSE random-seek stalls).
+    # None = auto-enable only for `/content/drive` paths | True = always stage | False = never stage.
+    stage_shards_to_local: bool | None = None
+    shard_stage_dir: str | None = None  # default: /content/tmp_shard_cache on Colab, else /tmp/model_300m_shards
 
     # ------------------------------------------------------------------
     # Batch Size, Gradient Accumulation & Training Horizon
     # ------------------------------------------------------------------
     # Effective tokens per optimizer step = batch_size * grad_accum_steps * max_context.
-    # For medium_config (max_context=256): 32 * 8 * 256 = 65,536 tokens/step.
-    # Gradient accumulation runs Muon 8x less often while keeping VRAM small.
-    batch_size: int = 16
-    grad_accum_steps: int = 8
+    # For full config (max_context=4096): 2 * 32 * 4096 = 262,144 tokens/step.
+    batch_size: int = 2
+    grad_accum_steps: int = 32
 
-    # Training horizon:
-    # - If `max_steps` is set, trains for exactly `max_steps` optimizer steps.
-    # - Else if `total_tokens` is set (e.g. 200_000_000), derives steps from `total_tokens`.
-    # - Else (`None`), trains for `num_epochs` full passes over all train_*.bin shards in `data_dir`
-    #   (on raw_data = 200M tokens -> ~3,051 optimizer steps at 65,536 tok/step).
+    # Training horizon priority:
+    # 1. If `max_steps` is set, trains for exactly `max_steps` optimizer steps.
+    # 2. Else if `stable_datasets` is non-empty, derives steps from the sum of token budgets
+    #    in `stable_datasets` (+ `decay_datasets` if non-empty).
+    # 3. Else if `total_tokens` is set, derives steps from `total_tokens`.
+    # 4. Else uses `num_epochs` passes over `data_dir`.
     total_tokens: int | None = None
     num_epochs: float = 1.0
     max_steps: int | None = None
@@ -91,16 +103,14 @@ class TrainingConfig:
     )
     compile_model_fullgraph: bool = True
     compile_model_mode: str = "default"  # safe with grad accumulation and eval
-    compile_muon: bool = True
-    compile_muon_mode: str = "default"  # NEVER use "reduce-overhead" on Muon (unstable)
 
     # ------------------------------------------------------------------
     # Evaluation & Loss Curve Logging
     # ------------------------------------------------------------------
     log_interval: int = 10  # log train metrics every N optimizer steps
-    eval_interval: int = 100  # evaluate validation loss every N optimizer steps
+    eval_interval: int = 200  # evaluate validation loss every N optimizer steps
     eval_steps: int = (
-        40  # micro-batches per validation pass (40 * 32 * 256 = 327K val tokens)
+        12  # micro-batches per dataset per eval (12 * 2 * 4096 = ~98K tok/ds -> ~393K across 4 datasets)
     )
     eval_at_step_zero: bool = True  # baseline val loss before step 1
     eval_at_decay_boundaries: bool = (
@@ -136,6 +146,3 @@ class TrainingConfig:
         )
         assert 0.0 <= self.decay_frac < 1.0, "decay_frac must be in [0, 1)"
         assert 0.0 <= self.warmup_frac < 1.0, "warmup_frac must be in [0, 1)"
-        assert self.compile_muon_mode != "reduce-overhead", (
-            "compile_muon_mode='reduce-overhead' is disabled because it is unstable with Muon."
-        )

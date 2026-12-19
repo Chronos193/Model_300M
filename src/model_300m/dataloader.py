@@ -1,14 +1,20 @@
 """Zero-copy memmap shard dataloader for Model_300M (.bin shards from data/tokenize_parquet.py).
 
 Supports:
-  - Single dataset folder (e.g. `raw_data/` containing `train_*.bin` and `val_*.bin`)
-  - Weighted multi-dataset mixing (e.g. FineWeb-Edu 40% / Cosmopedia 15% / Python 35% / FineMath 10%)
-  - Deterministic intra-shard sequence shuffling with exact, lightweight checkpoint resume
-  - Fixed deterministic validation passes for clean loss curves
+  - Exact per-dataset token budgets using ints or K/M/B strings (e.g. "500M", "1.5B", "4B")
+  - Separate dataset mixtures for WSD-S warmup+stable phase and decay phase
+  - Automatic local-SSD shard staging for Google Drive FUSE paths (eliminates random-seek stalls)
+  - Remaining-token quota mixing so every dataset hits its requested token budget closely
+  - Deterministic intra-shard sequence shuffling with exact checkpoint resume
+  - Fixed deterministic validation passes across all unique dataset folders
 """
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -22,6 +28,39 @@ HEADER_INTS = 256
 HEADER_BYTES = HEADER_INTS * 4  # 1024 bytes
 
 
+def parse_token_count(value: int | float | str) -> int:
+    """Parse a token budget given as int/float or K/M/B string (e.g. '4B', '1.5B', '500M')."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid token count: {value!r}")
+    if isinstance(value, (int, float)):
+        count = int(value)
+    elif isinstance(value, str):
+        s = value.strip().replace("_", "").replace(",", "").upper()
+        if not s:
+            raise ValueError("Token count string cannot be empty.")
+        multipliers = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
+        if s[-1] in multipliers:
+            count = int(round(float(s[:-1]) * multipliers[s[-1]]))
+        else:
+            count = int(round(float(s)))
+    else:
+        raise TypeError(f"Unsupported token count type: {type(value).__name__}")
+
+    if count <= 0:
+        raise ValueError(f"Token count must be positive, got {value!r} -> {count}")
+    return count
+
+
+def format_tokens(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.1f}K"
+    return str(n)
+
+
 @dataclass(frozen=True)
 class ShardInfo:
     path: Path
@@ -29,6 +68,72 @@ class ShardInfo:
     vocab_size: int
     eos_token_id: int
     itemsize: int
+
+    @property
+    def expected_bytes(self) -> int:
+        return HEADER_BYTES + self.num_tokens * self.itemsize
+
+
+class ShardStager:
+    """Copies shards from slow filesystems (e.g. Google Drive FUSE) to fast local SSD once."""
+
+    def __init__(
+        self,
+        stage_dir: str | Path | None = None,
+        stage_to_local: bool | None = None,
+    ):
+        self.stage_to_local = stage_to_local
+        if stage_dir is not None:
+            self.stage_dir = Path(stage_dir)
+        elif Path("/content").exists():
+            self.stage_dir = Path("/content/tmp_shard_cache")
+        else:
+            self.stage_dir = Path(tempfile.gettempdir()) / "model_300m_shards"
+
+    def should_stage(self, path: Path) -> bool:
+        if self.stage_to_local is True:
+            # Avoid copying a file onto itself.
+            try:
+                return path.resolve().parent != self.stage_dir.resolve()
+            except OSError:
+                return True
+        if self.stage_to_local is False:
+            return False
+        return str(path).startswith("/content/drive")
+
+    def stage(self, info: ShardInfo, namespace: str) -> tuple[Path, bool]:
+        """Return (path_to_mmap, was_staged)."""
+        if not self.should_stage(info.path):
+            return info.path, False
+
+        self.stage_dir.mkdir(parents=True, exist_ok=True)
+        safe_ns = namespace.replace(os.sep, "_").replace("/", "_")
+        local_path = self.stage_dir / f"{safe_ns}__{info.path.name}"
+
+        if local_path.exists() and local_path.stat().st_size == info.expected_bytes:
+            return local_path, True
+
+        tmp_path = self.stage_dir / f".{local_path.name}.tmp"
+        t0 = time.time()
+        try:
+            with open(info.path, "rb") as src, open(tmp_path, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+                dst.flush()
+            os.replace(tmp_path, local_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        mb = info.expected_bytes / (1024 * 1024)
+        print(
+            f"[STAGE] {safe_ns}/{info.path.name} -> {local_path} ({mb:.1f} MB in {time.time() - t0:.1f}s)",
+            flush=True,
+        )
+        return local_path, True
+
+    @staticmethod
+    def release(staged_path: Path | None, was_staged: bool) -> None:
+        if was_staged and staged_path is not None:
+            staged_path.unlink(missing_ok=True)
 
 
 def inspect_shard(path: Path, max_vocab_size: int | None = None) -> ShardInfo:
@@ -72,10 +177,10 @@ def inspect_shard(path: Path, max_vocab_size: int | None = None) -> ShardInfo:
     )
 
 
-def open_shard_memmap(info: ShardInfo) -> np.memmap:
+def open_shard_memmap(info: ShardInfo, local_path: Path | None = None) -> np.memmap:
     dtype = np.dtype("<u2") if info.itemsize == 2 else np.dtype("<u4")
     return np.memmap(
-        info.path,
+        local_path if local_path is not None else info.path,
         dtype=dtype,
         mode="r",
         offset=HEADER_BYTES,
@@ -91,7 +196,7 @@ def discover_shards(directory: Path, prefix: str, max_vocab_size: int | None = N
 
 
 class TrainShardStream:
-    """Single-dataset training stream with deterministic intra-shard shuffling and exact resume."""
+    """Single-dataset training stream with deterministic intra-shard shuffling, staging & exact resume."""
 
     def __init__(
         self,
@@ -99,6 +204,7 @@ class TrainShardStream:
         shards: list[ShardInfo],
         seq_len: int,
         seed: int = 42,
+        stager: ShardStager | None = None,
     ):
         if not shards:
             raise ValueError(f"Dataset '{name}': no training shards found.")
@@ -106,6 +212,7 @@ class TrainShardStream:
         self.shards = shards
         self.seq_len = int(seq_len)
         self.seed = int(seed)
+        self.stager = stager
         self.total_tokens = sum(s.num_tokens for s in shards)
 
         for s in shards:
@@ -121,6 +228,8 @@ class TrainShardStream:
         self._shard_order: list[int] = []
         self._active_mmap: np.memmap | None = None
         self._active_perm: np.ndarray | None = None
+        self._active_staged_path: Path | None = None
+        self._active_was_staged: bool = False
         self._load_epoch_order()
         self._open_active_shard()
 
@@ -128,10 +237,34 @@ class TrainShardStream:
         rng = np.random.default_rng(self.seed + self.epoch * 1_000_003)
         self._shard_order = rng.permutation(len(self.shards)).tolist()
 
+    def _release_active_shard(self) -> None:
+        self._active_mmap = None
+        if self._active_was_staged and self._active_staged_path is not None:
+            ShardStager.release(self._active_staged_path, True)
+        self._active_staged_path = None
+        self._active_was_staged = False
+
     def _open_active_shard(self) -> None:
+        prev_staged = self._active_staged_path
+        prev_was_staged = self._active_was_staged
+        self._active_mmap = None
+
         shard_idx = self._shard_order[self.shard_pos]
         info = self.shards[shard_idx]
-        self._active_mmap = open_shard_memmap(info)
+
+        if self.stager is not None:
+            local_path, was_staged = self.stager.stage(info, namespace=self.name)
+        else:
+            local_path, was_staged = info.path, False
+
+        # Clean up the previous staged shard once we've moved to a new file.
+        if prev_was_staged and prev_staged is not None and prev_staged != local_path:
+            ShardStager.release(prev_staged, True)
+
+        self._active_staged_path = local_path if was_staged else None
+        self._active_was_staged = was_staged
+        self._active_mmap = open_shard_memmap(info, local_path=local_path)
+
         num_seqs = (info.num_tokens - 1) // self.seq_len
         rng = np.random.default_rng(
             self.seed + self.epoch * 1_000_003 + shard_idx * 9_973 + 17
@@ -191,37 +324,62 @@ class TrainShardStream:
 
 
 class MixedTrainLoader:
-    """Weighted multi-dataset (or single-dataset) training loader with exact resume."""
+    """Multi-dataset training loader driven by per-dataset token budgets with exact quota mixing."""
 
     def __init__(
         self,
         streams: list[TrainShardStream],
-        weights: list[float],
+        target_tokens: list[int],
         batch_size: int,
+        seq_len: int,
         seed: int = 42,
         pin_memory: bool = False,
     ):
-        if not streams or len(streams) != len(weights):
-            raise ValueError("streams and weights must be non-empty and same length")
-        w = np.asarray(weights, dtype=np.float64)
-        if np.any(w <= 0):
-            raise ValueError(f"All dataset weights must be > 0, got {weights}")
+        if not streams or len(streams) != len(target_tokens):
+            raise ValueError("streams and target_tokens must be non-empty and same length")
+        targets = np.asarray(target_tokens, dtype=np.int64)
+        if np.any(targets <= 0):
+            raise ValueError(f"All dataset token budgets must be > 0, got {target_tokens}")
+
         self.streams = streams
-        self.probs = w / w.sum()
+        self.target_tokens = targets
+        self.tokens_consumed = np.zeros(len(streams), dtype=np.int64)
+        self.base_probs = targets.astype(np.float64) / targets.sum()
         self.batch_size = int(batch_size)
+        self.seq_len = int(seq_len)
+        self.tokens_per_batch = self.batch_size * self.seq_len
         self.pin_memory = bool(pin_memory)
         self.rng = np.random.default_rng(seed + 777)
         self.total_tokens = sum(s.total_tokens for s in streams)
+        self.target_total_tokens = int(targets.sum())
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         if len(self.streams) == 1:
+            self.tokens_consumed[0] += self.tokens_per_batch
             return self.streams[0].next_batch(self.batch_size, pin_memory=self.pin_memory)
-        idx = int(self.rng.choice(len(self.streams), p=self.probs))
+
+        remaining = np.maximum(0, self.target_tokens - self.tokens_consumed)
+        rem_sum = int(remaining.sum())
+        if rem_sum > 0:
+            probs = remaining.astype(np.float64) / rem_sum
+        else:
+            probs = self.base_probs
+
+        idx = int(self.rng.choice(len(self.streams), p=probs))
+        self.tokens_consumed[idx] += self.tokens_per_batch
         return self.streams[idx].next_batch(self.batch_size, pin_memory=self.pin_memory)
+
+    def summary(self) -> str:
+        parts = []
+        for s, tgt in zip(self.streams, self.target_tokens):
+            pct = 100.0 * int(tgt) / max(self.target_total_tokens, 1)
+            parts.append(f"{s.name}={format_tokens(int(tgt))} ({pct:.1f}%)")
+        return ", ".join(parts)
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "rng_state": self.rng.bit_generator.state,
+            "tokens_consumed": self.tokens_consumed.tolist(),
             "streams": [s.state_dict() for s in self.streams],
         }
 
@@ -231,10 +389,12 @@ class MixedTrainLoader:
         for stream in self.streams:
             if stream.name in saved_streams:
                 stream.load_state_dict(saved_streams[stream.name])
+        if "tokens_consumed" in state and len(state["tokens_consumed"]) == len(self.streams):
+            self.tokens_consumed = np.asarray(state["tokens_consumed"], dtype=np.int64)
 
 
 class ValidationLoader:
-    """Deterministic sequential validation loader over val_*.bin shards."""
+    """Deterministic sequential validation loader over val_*.bin shards (cached locally when staged)."""
 
     def __init__(
         self,
@@ -243,12 +403,14 @@ class ValidationLoader:
         seq_len: int,
         batch_size: int,
         pin_memory: bool = False,
+        stager: ShardStager | None = None,
     ):
         self.name = name
         self.shards = shards
         self.seq_len = int(seq_len)
         self.batch_size = int(batch_size)
         self.pin_memory = bool(pin_memory)
+        self.stager = stager
         self.total_tokens = sum(s.num_tokens for s in shards)
         self.max_batches = sum(
             (s.num_tokens - 1) // self.seq_len for s in shards
@@ -260,14 +422,18 @@ class ValidationLoader:
         for info in self.shards:
             if yielded >= max_steps:
                 break
-            mm = open_shard_memmap(info)
+            local_path = (
+                self.stager.stage(info, namespace=f"val_{self.name}")[0]
+                if self.stager is not None
+                else info.path
+            )
+            mm = open_shard_memmap(info, local_path=local_path)
             num_seqs = (info.num_tokens - 1) // self.seq_len
             n_full_batches = num_seqs // self.batch_size
             for b in range(n_full_batches):
                 if yielded >= max_steps:
                     break
                 base = b * self.batch_size * self.seq_len
-                # Contiguous slice of (B * seq_len + 1) tokens -> zero-loop reshape!
                 chunk = np.empty((self.batch_size, self.seq_len + 1), dtype=np.int64)
                 for i in range(self.batch_size):
                     s = base + i * self.seq_len
@@ -279,56 +445,146 @@ class ValidationLoader:
                 yielded += 1
 
 
-def build_dataloaders(
-    data_dir: str,
-    dataset_weights: dict[str, float],
+def _unique_dataset_name(folder: Path, used: set[str], fallback: str) -> str:
+    base = folder.name or fallback
+    name = base
+    suffix = 2
+    while name in used:
+        name = f"{base}_{suffix}"
+        suffix += 1
+    used.add(name)
+    return name
+
+
+def _build_phase_loader(
+    *,
+    phase_name: str,
+    dataset_tokens: dict[str, int | str],
     seq_len: int,
     batch_size: int,
     vocab_size: int,
-    seed: int = 42,
-    pin_memory: bool = False,
-) -> tuple[MixedTrainLoader, dict[str, ValidationLoader]]:
-    """Build training and validation loaders from either `dataset_weights` or `data_dir`."""
-    sources = (
-        [(Path(d), float(w)) for d, w in dataset_weights.items()]
-        if dataset_weights
-        else [(Path(data_dir), 1.0)]
-    )
+    seed: int,
+    pin_memory: bool,
+    stager: ShardStager,
+    val_loaders: dict[str, ValidationLoader],
+    seen_val_dirs: dict[Path, str],
+    used_names: set[str],
+) -> MixedTrainLoader:
+    streams: list[TrainShardStream] = []
+    targets: list[int] = []
 
-    train_streams: list[TrainShardStream] = []
-    stream_weights: list[float] = []
-    val_loaders: dict[str, ValidationLoader] = {}
+    for idx, (folder_str, raw_budget) in enumerate(dataset_tokens.items()):
+        folder = Path(folder_str)
+        target_tok = parse_token_count(raw_budget)
+        key = folder.resolve()
+        if key in seen_val_dirs:
+            name = seen_val_dirs[key]
+        else:
+            name = _unique_dataset_name(folder, used_names, fallback=f"{phase_name}_{idx}")
+            seen_val_dirs[key] = name
 
-    for idx, (folder, weight) in enumerate(sources):
-        name = folder.name or f"dataset_{idx}"
         train_shards = discover_shards(folder, "train", max_vocab_size=vocab_size)
         if not train_shards:
             raise FileNotFoundError(f"No train_*.bin shards found in {folder}")
-        train_streams.append(
+
+        available = sum(s.num_tokens for s in train_shards)
+        if target_tok > available:
+            epochs_needed = target_tok / max(available, 1)
+            print(
+                f"[DATA NOTE] {phase_name}/{name}: target={format_tokens(target_tok)} > "
+                f"available={format_tokens(available)} ({epochs_needed:.2f} epochs; will loop shards).",
+                flush=True,
+            )
+
+        streams.append(
             TrainShardStream(
                 name=name,
                 shards=train_shards,
                 seq_len=seq_len,
                 seed=seed + idx * 10_007,
+                stager=stager,
             )
         )
-        stream_weights.append(weight)
+        targets.append(target_tok)
 
-        val_shards = discover_shards(folder, "val", max_vocab_size=vocab_size)
-        if val_shards:
-            val_loaders[name] = ValidationLoader(
-                name=name,
-                shards=val_shards,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                pin_memory=pin_memory,
-            )
+        if name not in val_loaders:
+            val_shards = discover_shards(folder, "val", max_vocab_size=vocab_size)
+            if val_shards:
+                val_loaders[name] = ValidationLoader(
+                    name=name,
+                    shards=val_shards,
+                    seq_len=seq_len,
+                    batch_size=batch_size,
+                    pin_memory=pin_memory,
+                    stager=stager,
+                )
 
-    train_loader = MixedTrainLoader(
-        streams=train_streams,
-        weights=stream_weights,
+    return MixedTrainLoader(
+        streams=streams,
+        target_tokens=targets,
         batch_size=batch_size,
+        seq_len=seq_len,
         seed=seed,
         pin_memory=pin_memory,
     )
-    return train_loader, val_loaders
+
+
+def build_dataloaders(
+    *,
+    stable_datasets: dict[str, int | str],
+    decay_datasets: dict[str, int | str] | None = None,
+    data_dir: str = "raw_data",
+    seq_len: int,
+    batch_size: int,
+    vocab_size: int,
+    seed: int = 42,
+    pin_memory: bool = False,
+    stage_to_local: bool | None = None,
+    stage_dir: str | Path | None = None,
+) -> tuple[MixedTrainLoader, MixedTrainLoader | None, dict[str, ValidationLoader]]:
+    """Build warmup+stable loader, optional decay loader, and deduplicated val loaders."""
+    stager = ShardStager(stage_dir=stage_dir, stage_to_local=stage_to_local)
+    val_loaders: dict[str, ValidationLoader] = {}
+    seen_val_dirs: dict[Path, str] = {}
+    used_names: set[str] = set()
+
+    if stable_datasets:
+        stable_spec = stable_datasets
+    else:
+        fallback_dir = Path(data_dir)
+        fallback_shards = discover_shards(fallback_dir, "train", max_vocab_size=vocab_size)
+        if not fallback_shards:
+            raise FileNotFoundError(f"No train_*.bin shards found in {fallback_dir}")
+        stable_spec = {data_dir: sum(s.num_tokens for s in fallback_shards)}
+
+    stable_loader = _build_phase_loader(
+        phase_name="stable",
+        dataset_tokens=stable_spec,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        vocab_size=vocab_size,
+        seed=seed,
+        pin_memory=pin_memory,
+        stager=stager,
+        val_loaders=val_loaders,
+        seen_val_dirs=seen_val_dirs,
+        used_names=used_names,
+    )
+
+    decay_loader: MixedTrainLoader | None = None
+    if decay_datasets:
+        decay_loader = _build_phase_loader(
+            phase_name="decay",
+            dataset_tokens=decay_datasets,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            vocab_size=vocab_size,
+            seed=seed + 500_009,
+            pin_memory=pin_memory,
+            stager=stager,
+            val_loaders=val_loaders,
+            seen_val_dirs=seen_val_dirs,
+            used_names=used_names,
+        )
+
+    return stable_loader, decay_loader, val_loaders
