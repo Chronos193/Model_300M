@@ -35,15 +35,24 @@ class TrainingConfig:
     # When non-empty, total_steps = stable_steps + decay_steps and the decay window is placed
     # automatically over the final `decay_steps` (unless `wsd_decay_windows` is set explicitly).
     # Leave empty {} to reuse `stable_datasets` during decay as well.
-    decay_datasets: dict[str, int | str] = field(default_factory=dict)
+    decay_datasets: dict[str, int | str] = field(
+        default_factory=lambda: {
+            "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": "100M",
+            "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": "200M",
+            "/content/drive/MyDrive/model_300m_data/stack_edu_python": "300M",
+            "/content/drive/MyDrive/model_300m_data/finemath_4plus": "500M",
+        }
+    )
 
     # Fallback single folder (only used when `stable_datasets` is empty {}).
-    data_dir: str = "raw_data"
+    # data_dir: str = "raw_data"
 
     # Stage Google Drive shards to local SSD before memmapping (eliminates Drive FUSE random-seek stalls).
     # None = auto-enable only for `/content/drive` paths | True = always stage | False = never stage.
     stage_shards_to_local: bool | None = None
-    shard_stage_dir: str | None = None  # default: /content/tmp_shard_cache on Colab, else /tmp/model_300m_shards
+    shard_stage_dir: str | None = (
+        None  # default: /content/tmp_shard_cache on Colab, else /tmp/model_300m_shards
+    )
 
     # ------------------------------------------------------------------
     # Batch Size, Gradient Accumulation & Training Horizon
@@ -109,9 +118,7 @@ class TrainingConfig:
     # ------------------------------------------------------------------
     log_interval: int = 10  # log train metrics every N optimizer steps
     eval_interval: int = 200  # evaluate validation loss every N optimizer steps
-    eval_steps: int = (
-        12  # micro-batches per dataset per eval (12 * 2 * 4096 = ~98K tok/ds -> ~393K across 4 datasets)
-    )
+    eval_steps: int = 12  # micro-batches per dataset per eval (12 * 2 * 4096 = ~98K tok/ds -> ~393K across 4 datasets)
     eval_at_step_zero: bool = True  # baseline val loss before step 1
     eval_at_decay_boundaries: bool = (
         True  # auto-eval right at decay start D_i and end T_i
