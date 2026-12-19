@@ -28,7 +28,7 @@ class TrainingConfig:
             "/content/drive/MyDrive/model_300m_data/fineweb_edu_10bt": "4B",
             "/content/drive/MyDrive/model_300m_data/cosmopedia_v2": "1.5B",
             "/content/drive/MyDrive/model_300m_data/stack_edu_python": "3.5B",
-            "/content/drive/MyDrive/model_300m_data/finemath_4plus": "1B",
+            "/content/drive/MyDrive/model_300m_data/finemath_4plus": "2B",
         }
     )
     # Optional high-quality datasets used ONLY during the WSD-S decay phase.

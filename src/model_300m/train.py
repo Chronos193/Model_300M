@@ -26,21 +26,111 @@ import os
 import random
 import shutil
 import signal
+import tarfile
 import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-# Configure persistent torch.compile / Triton caches on Google Drive BEFORE importing torch.
+# Keep torch.compile / Triton caches on fast local SSD (never directly on Drive FUSE, which
+# stalls in uninterruptible D-state on tiny metadata/flock ops), and sync a single .tar archive
+# to/from Google Drive once per VM session.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+LOCAL_TORCH_CACHE: Path | None = None
+DRIVE_TORCH_CACHE_TAR: Path | None = None
+
+
+def _cache_fingerprint(root: Path) -> tuple[int, int]:
+    """Return (file_count, total_bytes) under `root` to detect newly compiled cache entries."""
+    count = 0
+    total_bytes = 0
+    if not root.exists():
+        return (0, 0)
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fname in filenames:
+            try:
+                total_bytes += os.path.getsize(os.path.join(dirpath, fname))
+                count += 1
+            except OSError:
+                continue
+    return (count, total_bytes)
+
+
+def _restore_torch_cache_tar(tar_path: Path, local_root: Path) -> None:
+    if not tar_path.exists():
+        return
+    if _cache_fingerprint(local_root)[0] > 0:
+        return  # already populated on this VM
+    local_root.mkdir(parents=True, exist_ok=True)
+    local_tmp_tar = local_root.parent / f".{tar_path.name}.in"
+    t0 = time.time()
+    try:
+        with open(tar_path, "rb") as src, open(local_tmp_tar, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+        with tarfile.open(local_tmp_tar, "r") as tf:
+            tf.extractall(path=local_root, filter="data")
+        mb = local_tmp_tar.stat().st_size / (1024 * 1024)
+        print(
+            f"[CACHE] Restored torch_cache.tar ({mb:.1f} MB) -> {local_root} in {time.time() - t0:.1f}s",
+            flush=True,
+        )
+    except Exception as exc:
+        print(
+            f"[CACHE] Warning: could not restore {tar_path} ({exc}); will compile fresh.",
+            flush=True,
+        )
+    finally:
+        local_tmp_tar.unlink(missing_ok=True)
+
+
+def _save_torch_cache_tar(
+    local_root: Path | None,
+    tar_path: Path | None,
+    last_fingerprint: tuple[int, int],
+) -> tuple[int, int]:
+    """Pack local_root into a single uncompressed .tar on Drive if new cache files were written."""
+    if local_root is None or tar_path is None:
+        return last_fingerprint
+    cur = _cache_fingerprint(local_root)
+    if cur[0] == 0 or cur == last_fingerprint:
+        return last_fingerprint
+
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    local_tmp_tar = local_root.parent / f".{tar_path.name}.out"
+    drive_tmp_tar = tar_path.parent / f".{tar_path.name}.tmp"
+    t0 = time.time()
+    try:
+        with tarfile.open(local_tmp_tar, "w") as tf:
+            tf.add(local_root, arcname=".")
+        with open(local_tmp_tar, "rb") as src, open(drive_tmp_tar, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(drive_tmp_tar, tar_path)
+        mb = local_tmp_tar.stat().st_size / (1024 * 1024)
+        print(
+            f"[CACHE] Saved torch_cache.tar ({mb:.1f} MB, {cur[0]} files) -> {tar_path} in {time.time() - t0:.1f}s",
+            flush=True,
+        )
+        return cur
+    except Exception as exc:
+        print(f"[CACHE] Warning: failed to save {tar_path}: {exc}", flush=True)
+        return last_fingerprint
+    finally:
+        local_tmp_tar.unlink(missing_ok=True)
+        drive_tmp_tar.unlink(missing_ok=True)
+
+
 if Path("/content/drive/MyDrive").exists():
-    CACHE_ROOT = "/content/drive/MyDrive/model_160m_ckpts/torch_cache"
-    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", f"{CACHE_ROOT}/inductor")
-    os.environ.setdefault("TRITON_CACHE_DIR", f"{CACHE_ROOT}/triton")
+    LOCAL_TORCH_CACHE = Path("/content/torch_cache")
+    DRIVE_TORCH_CACHE_TAR = Path("/content/drive/MyDrive/model_160m_ckpts/torch_cache.tar")
+    (LOCAL_TORCH_CACHE / "inductor").mkdir(parents=True, exist_ok=True)
+    (LOCAL_TORCH_CACHE / "triton").mkdir(parents=True, exist_ok=True)
+    _restore_torch_cache_tar(DRIVE_TORCH_CACHE_TAR, LOCAL_TORCH_CACHE)
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(LOCAL_TORCH_CACHE / "inductor"))
+    os.environ.setdefault("TRITON_CACHE_DIR", str(LOCAL_TORCH_CACHE / "triton"))
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
-    Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
-    Path(os.environ["TRITON_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
 
 import numpy as np
 import torch
@@ -661,6 +751,7 @@ def train() -> None:
         )
 
     # 6. Training loop
+    cache_fp = _cache_fingerprint(LOCAL_TORCH_CACHE) if LOCAL_TORCH_CACHE is not None else (0, 0)
     raw_model.train()
     for opt in optimizers:
         opt.zero_grad(set_to_none=True)
@@ -769,6 +860,13 @@ def train() -> None:
                 last_log_time = now
                 log_tokens = 0
 
+            # Sync newly compiled Inductor/Triton kernels back to Drive as one .tar once after step 1.
+            if step == start_step + 1 and LOCAL_TORCH_CACHE is not None:
+                cache_fp = _save_torch_cache_tar(
+                    LOCAL_TORCH_CACHE, DRIVE_TORCH_CACHE_TAR, cache_fp
+                )
+                last_log_time = time.time()
+
             # --- Validation ---
             need_eval = bool(val_loaders) and (
                 step % tcfg.eval_interval == 0 or is_final or is_boundary
@@ -812,6 +910,10 @@ def train() -> None:
                     },
                 )
                 # Reset throughput window so eval time doesn't skew tok/s.
+                if LOCAL_TORCH_CACHE is not None:
+                    cache_fp = _save_torch_cache_tar(
+                        LOCAL_TORCH_CACHE, DRIVE_TORCH_CACHE_TAR, cache_fp
+                    )
                 last_log_time = time.time()
                 log_tokens = 0
 
